@@ -628,10 +628,22 @@ static void ena_start_xmit(struct ena_ring *tx_ring)
         ena_trace(NULL, ENA_DBG | ENA_TXPTH, "\ndequeued mbuf %p\n", mbuf);
 
         if (unlikely((ret = ena_xmit_mbuf(tx_ring, &mbuf)) != 0)) {
-            if (ret == ENA_COM_NO_MEM) {
+            if ((ret == ENA_COM_NO_MEM) || (ret == ENA_COM_NO_SPACE)) {
+                /* The submission queue is full, so put the packet back and
+                   stop the ring: ena_deferred_mq_start() would otherwise
+                   re-enter this loop for as long as the queue stays full, and
+                   the transmit cleanup that frees submission queue entries
+                   runs on the same runloop, so the spin would starve the only
+                   thing that can end it. Re-check the ring after the barrier
+                   so that a completion racing the stop is not lost. */
                 assert(enqueue(tx_ring->br, mbuf));
-            } else if (ret == ENA_COM_NO_SPACE) {
-                assert(enqueue(tx_ring->br, mbuf));
+                tx_ring->running = false;
+                tx_ring->tx_stats.queue_stop++;
+                memory_barrier();
+                if (ena_com_sq_have_enough_space(tx_ring->ena_com_io_sq, ENA_TX_RESUME_THRESH)) {
+                    tx_ring->running = true;
+                    tx_ring->tx_stats.queue_wakeup++;
+                }
             } else {
                 pbuf_free(mbuf);
             }
