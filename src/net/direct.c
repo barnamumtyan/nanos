@@ -133,7 +133,7 @@ static void direct_dealloc(direct d)
     if (d->p) {
         tcp_lock(d->p);
         tcp_arg(d->p, 0);
-        tcp_close(d->p);
+        tcp_close_locked(d->p);     /* d->p may be a listen pcb */
         tcp_unlock(d->p);
         tcp_unref(d->p);
     }
