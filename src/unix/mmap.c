@@ -1191,16 +1191,33 @@ void truncate_file_maps(process p, fsfile f, u64 new_length)
     vmap_unlock(p);
 }
 
-closure_func_basic(vmap_handler, boolean, msync_vmap,
-                   vmap vm)
+closure_function(1, 1, boolean, msync_vmap,
+                 merge, m,
+                 vmap vm)
 {
     if ((vm->flags & VMAP_FLAG_SHARED) &&
         (vm->flags & VMAP_FLAG_MMAP) &&
         (vm->flags & VMAP_MMAP_TYPE_MASK) == VMAP_MMAP_TYPE_FILEBACKED) {
         vmap_assert(vm->cache_node);
-        pagecache_node_scan(vm->cache_node, vm->node.r, 0);
+        pagecache_node_scan(vm->cache_node, vm->node.r, apply_merge(bound(m)));
     }
     return true;
+}
+
+closure_function(1, 1, void, msync_complete,
+                 boolean, have_gap,
+                 status s)
+{
+    thread t = current;
+    sysreturn rv;
+    if (bound(have_gap))
+        rv = -ENOMEM;
+    else
+        rv = is_ok(s) ? 0 : -EIO;
+    if (!is_ok(s))
+        timm_dealloc(s);
+    syscall_return(t, rv);
+    closure_finish();
 }
 
 static sysreturn msync(void *addr, u64 length, int flags)
@@ -1210,14 +1227,6 @@ static sysreturn msync(void *addr, u64 length, int flags)
         (flags & syncflags) == syncflags)
         return -EINVAL;
 
-    boolean have_gap = false;
-    if (flags & MS_SYNC) {
-        process p = current->p;
-        range q = irangel(u64_from_pointer(addr), pad(length, PAGESIZE));
-        have_gap = (vmap_range_walk(p, q, stack_closure_func(vmap_handler, msync_vmap), false) ==
-                RM_ABORT);
-    }
-
     /* TODO: Linux appears to only use MS_INVALIDATE to test whether a
        map is locked (and return -EBUSY if it is). We don't swap out
        pages, so mlock is a stub for us. For now, assume that the safest
@@ -1226,10 +1235,29 @@ static sysreturn msync(void *addr, u64 length, int flags)
     if (flags & MS_INVALIDATE)
         return -EBUSY;
 
+    if (!(flags & MS_SYNC))
+        return 0;
+
+    /* MS_SYNC returns only once the pages have been written out, so hand each
+       node scan a completion and sleep until they all report back. Waiting
+       also bounds the writeback work in flight: an msync that returned early
+       could be reissued without limit, and each call queues another commit
+       operation on a node that completes them one at a time. */
+    status_handler completion = contextual_closure(msync_complete, false);
+    if (completion == INVALID_ADDRESS)
+        return -ENOMEM;
+    merge m = allocate_merge(mmap_info.h, completion);
+    status_handler sh = apply_merge(m);
+    process p = current->p;
+    range q = irangel(u64_from_pointer(addr), pad(length, PAGESIZE));
+    if (vmap_range_walk(p, q, stack_closure(msync_vmap, m), false) == RM_ABORT)
+        closure_member(msync_complete, completion, have_gap) = true;
+
     /* While an fsync for some types of filesystems makes sense here,
        it doesn't seem to be necessary for block storage - unless some
        use case would have an msync followed by a hard reset / poweroff. */
-    return have_gap ? -ENOMEM : 0;
+    apply(sh, STATUS_OK);
+    return thread_maybe_sleep_uninterruptible(current);
 }
 
 static sysreturn mmap(void *addr, u64 length, int prot, int flags, int fd, u64 offset)

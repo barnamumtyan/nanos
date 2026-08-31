@@ -140,6 +140,7 @@ LDFLAGS-ktest=		-static
 
 SRCS-mmap= \
 	$(CURDIR)/mmap.c \
+	$(CURDIR)/msync_wait.c \
 	$(CURDIR)/vmap_flush.c \
 	$(SRCDIR)/unix_process/unix_process_runtime.c \
 	$(RUNTIME)
