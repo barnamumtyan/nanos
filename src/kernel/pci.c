@@ -31,11 +31,21 @@ static u32 pci_bar_len(pci_dev dev, int bar)
 
 u64 pci_bar_size(pci_dev dev, u8 type, u8 flags, int bar)
 {
+    /* Sizing writes all-ones to the BAR, which a decoding device answers on
+       until the original value is restored. Turn decoding off for the
+       duration, as Linux does in __pci_read_base(). */
+    u16 cmd = pci_cfgread(dev, PCIR_COMMAND, 2);
+    u16 decode = cmd & (PCIM_CMD_IOEN | PCIM_CMD_MEMORYEN);
+    if (decode)
+        pci_cfgwrite(dev, PCIR_COMMAND, 2, cmd & ~decode);
     u32 mask = type == PCI_BAR_MEMORY ? ~PCI_BAR_B_MEMORY_MASK : ~PCI_BAR_B_IOPORT_MASK;
     u32 len_lo = pci_bar_len(dev, bar);
+    u32 len_hi = ((len_lo != 0) && (flags & PCI_BAR_F_64BIT)) ? pci_bar_len(dev, bar + 1) :
+                 0xffffffff;
+    if (decode)
+        pci_cfgwrite(dev, PCIR_COMMAND, 2, cmd);
     if (len_lo == 0)    /* BAR not implemented */
         return 0;
-    u32 len_hi = (flags & PCI_BAR_F_64BIT) ? pci_bar_len(dev, bar + 1) : 0xffffffff;
     return ~(((u64) len_hi << 32) | (len_lo & mask)) + 1;
 }
 
