@@ -491,7 +491,8 @@ static void pvscsi_attach(heap general, storage_attach a, heap page_allocator, p
         u32 base = pci_cfgread(dev->dev, PCIR_BAR(barid), 4);
 
         if ((PCI_BAR_B_TYPE_MASK & base) == PCI_BAR_MEMORY) {
-            pci_bar_init(dev->dev, &dev->bar, barid, 0, -1);
+            if (!pci_bar_init(dev->dev, &dev->bar, barid, 0, -1))
+                continue;
             bar_found = true;
             break;
         }

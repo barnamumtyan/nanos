@@ -156,7 +156,10 @@ static inline u8 pci_get_hdrtype(pci_dev dev)
  */
 
 u64 pci_bar_size(pci_dev dev, u8 type, u8 flags, int bar);
-void pci_bar_init(pci_dev dev, struct pci_bar *b, int bar, bytes offset, bytes length);
+/* Returns false if the device does not implement the BAR, or if the BAR was
+   not assigned an address range: the caller then holds no mapping, and
+   pci_bar_deinit() on it is a no-op. */
+boolean pci_bar_init(pci_dev dev, struct pci_bar *b, int bar, bytes offset, bytes length);
 void pci_bar_deinit(struct pci_bar *b);
 void pci_platform_init(void);
 void pci_platform_init_bar(pci_dev dev, int bar);

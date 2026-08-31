@@ -1512,8 +1512,13 @@ static int ena_map_llq_mem_bar(pci_dev pdev, struct ena_com_dev *ena_dev)
 {
     struct ena_adapter *adapter = ena_dev->dmadev;
 
-    /* Try to allocate resources for LLQ bar */
-    pci_bar_init(pdev, &adapter->memory, ENA_MEM_BAR, 0, -1);
+    /* Try to allocate resources for LLQ bar. The BAR is optional: a device that
+     * does not implement it is left with mem_bar unset. */
+    if (!pci_bar_init(pdev, &adapter->memory, ENA_MEM_BAR, 0, -1)) {
+        ena_trace(NULL, ENA_WARNING,
+                  "Unable to allocate LLQ bar resource. LLQ mode won't be used.\n");
+        return 0;
+    }
 
     /*
      * Save virtual address of the device's memory region
@@ -2083,7 +2088,10 @@ static boolean ena_attach(heap general, heap page_allocator, pci_dev d)
     adapter->ena_dev = ena_dev;
     ena_dev->dmadev = adapter;
 
-    pci_bar_init(adapter->pdev, &adapter->registers, ENA_REG_BAR, 0, -1);
+    if (!pci_bar_init(adapter->pdev, &adapter->registers, ENA_REG_BAR, 0, -1)) {
+        device_printf(d, "failed to map ENA register bar\n");
+        goto err_dev_free;
+    }
     rc = ena_map_llq_mem_bar(d, ena_dev);
     if (unlikely(rc != 0)) {
         device_printf(d, "failed to map ENA mem bar\n");

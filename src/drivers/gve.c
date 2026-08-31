@@ -789,8 +789,14 @@ static boolean gve_init(gve adapter)
     adapter->adminq = allocate(adapter->contiguous, PAGESIZE);
     if (adapter->adminq == INVALID_ADDRESS)
         return false;
-    pci_bar_init(adapter->pdev, &adapter->reg_bar, GVE_REGISTER_BAR, 0, -1);
-    pci_bar_init(adapter->pdev, &adapter->db_bar, GVE_DOORBELL_BAR, 0, -1);
+    if (!pci_bar_init(adapter->pdev, &adapter->reg_bar, GVE_REGISTER_BAR, 0, -1)) {
+        msg_err("GVE: failed to map register bar");
+        goto err0;
+    }
+    if (!pci_bar_init(adapter->pdev, &adapter->db_bar, GVE_DOORBELL_BAR, 0, -1)) {
+        msg_err("GVE: failed to map doorbell bar");
+        goto err1;
+    }
     pci_enable_io_and_memory(adapter->pdev);
     init_closure_func(&adapter->link_status_handler, thunk, gve_link_status_handler);
     adapter->adminq_head = 0;
@@ -821,6 +827,7 @@ static boolean gve_init(gve adapter)
   err1:
     pci_bar_deinit(&adapter->db_bar);
     pci_bar_deinit(&adapter->reg_bar);
+  err0:
     deallocate(adapter->contiguous, adapter->adminq, PAGESIZE);
     return false;
 }

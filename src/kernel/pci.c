@@ -32,12 +32,14 @@ static u32 pci_bar_len(pci_dev dev, int bar)
 u64 pci_bar_size(pci_dev dev, u8 type, u8 flags, int bar)
 {
     u32 mask = type == PCI_BAR_MEMORY ? ~PCI_BAR_B_MEMORY_MASK : ~PCI_BAR_B_IOPORT_MASK;
-    u32 len_lo = pci_bar_len(dev, bar) & mask;
+    u32 len_lo = pci_bar_len(dev, bar);
+    if (len_lo == 0)    /* BAR not implemented */
+        return 0;
     u32 len_hi = (flags & PCI_BAR_F_64BIT) ? pci_bar_len(dev, bar + 1) : 0xffffffff;
-    return ~(((u64) len_hi << 32) | len_lo) + 1;
+    return ~(((u64) len_hi << 32) | (len_lo & mask)) + 1;
 }
 
-void pci_bar_init(pci_dev dev, struct pci_bar *b, int bar, bytes offset, bytes length)
+boolean pci_bar_init(pci_dev dev, struct pci_bar *b, int bar, bytes offset, bytes length)
 {
     pci_debug("%s: bus %d, slot %d, function %d, bar %d, offset 0x%lx, length 0x%lx\n",
               func_ss, dev->bus, dev->slot, dev->function, bar, offset, length);
@@ -60,6 +62,15 @@ void pci_bar_init(pci_dev dev, struct pci_bar *b, int bar, bytes offset, bytes l
     pci_debug("   bar %d: type %d, addr 0x%lx, size 0x%lx, flags 0x%x\n",
               bar, b->type, b->addr, b->size, b->flags);
 
+    /* A BAR the device does not implement sizes to 0; one that could not be
+       assigned an address range reads a base of 0. */
+    if ((b->size == 0) || ((b->type == PCI_BAR_MEMORY) && (b->addr == 0))) {
+        b->addr = 0;
+        b->vaddr = 0;
+        b->vlen = 0;
+        return false;
+    }
+
     if (b->type == PCI_BAR_MEMORY) {
         // map memory
         if (length == -1)
@@ -74,11 +85,12 @@ void pci_bar_init(pci_dev dev, struct pci_bar *b, int bar, bytes offset, bytes l
         map(u64_from_pointer(b->vaddr), pa & ~PAGEMASK, b->vlen, pageflags_writable(pageflags_device()));
         b->vaddr += pa & PAGEMASK;
     }
+    return true;
 }
 
 void pci_bar_deinit(struct pci_bar *b)
 {
-    if (b->type == PCI_BAR_MEMORY) {
+    if ((b->type == PCI_BAR_MEMORY) && (b->vlen != 0)) {
         u64 vaddr_aligned = u64_from_pointer(b->vaddr) & ~PAGEMASK;
         unmap(vaddr_aligned, b->vlen);
         deallocate(virtual_page, vaddr_aligned, b->vlen);
@@ -145,7 +157,8 @@ int pci_enable_msix(pci_dev dev)
     u32 msix_table = pci_cfgread(dev, cp + 4, 4);
     int bar = msix_table & 0x7;
     bytes offset = msix_table & ~0x7;
-    pci_bar_init(dev, &dev->msix_bar, bar, offset, -1);
+    if (!pci_bar_init(dev, &dev->msix_bar, bar, offset, -1))
+        return 0;
     pci_debug("%s: msix_config.msix_table 0x%x, msix_table %p\n", func_ss,
               msix_table, dev->msix_bar.vaddr);
 

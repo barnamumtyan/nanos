@@ -319,7 +319,10 @@ closure_function(3, 1, boolean, ata_pci_probe,
 
     dev->h = general;
     dev->io_max_blocks = ata_get_io_max_blocks(dev->ata);
-    pci_bar_init(d, &dev->bmr, 4, 0, -1);
+    if (!pci_bar_init(d, &dev->bmr, 4, 0, -1)) {   /* bus master DMA registers */
+        ata_pci_dealloc(general, contiguous, dev);
+        return false;
+    }
     pci_set_bus_master(d);
     list_init(&dev->reqs);
     spin_lock_init(&dev->lock);

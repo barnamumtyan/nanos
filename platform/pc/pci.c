@@ -176,13 +176,17 @@ void pci_platform_init_bar(pci_dev dev, int bar)
         pci_cfgwrite(dev, PCIR_BAR(bar), 4, base);
         return;
     }
+    u64 size = pci_bar_size(dev, PCI_BAR_MEMORY, base & PCI_BAR_B_MEMORY_MASK, bar);
+    if (size == 0) {    /* BAR not implemented: nothing to allocate */
+        pci_plat_debug("   bar %d not implemented\n", bar);
+        return;
+    }
     id_heap iomem = pci_bus_get_iomem(dev->bus);
     if (!iomem) {
         msg_err("%s: I/O memory heap not available for bus %d", func_ss, dev->bus);
         return;
     }
-    base = id_heap_alloc_subrange(iomem,
-        pci_bar_size(dev, PCI_BAR_MEMORY, base & PCI_BAR_B_MEMORY_MASK, bar), 0, U64_FROM_BIT(32));
+    base = id_heap_alloc_subrange(iomem, size, 0, U64_FROM_BIT(32));
     if (base != INVALID_PHYSICAL) {
         pci_plat_debug("   allocated base 0x%lx\n", base);
         pci_cfgwrite(dev, PCIR_BAR(bar), 4, base);

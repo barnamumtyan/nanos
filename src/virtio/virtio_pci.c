@@ -343,11 +343,11 @@ static void vtpci_legacy_alloc_resources(vtpci dev)
     dev->regs[VTPCI_REG_CONFIG_MSIX_VECTOR] = VIRTIO_MSI_CONFIG_VECTOR;
     dev->regs[VTPCI_REG_ISR_STATUS] = VIRTIO_PCI_ISR;
 
-    pci_bar_init(dev->dev, &dev->common_config, 0, 0, -1);
+    assert(pci_bar_init(dev->dev, &dev->common_config, 0, 0, -1));
     runtime_memcpy(&dev->notify_config, &dev->common_config, sizeof(dev->notify_config));
-    pci_bar_init(dev->dev, &dev->device_config, 0,
-                 dev->msix_entries ? VIRTIO_MSI_DEVICE_CONFIG :
-                 VIRTIO_NON_MSI_DEVICE_CONFIG, -1);
+    assert(pci_bar_init(dev->dev, &dev->device_config, 0,
+                        dev->msix_entries ? VIRTIO_MSI_DEVICE_CONFIG :
+                        VIRTIO_NON_MSI_DEVICE_CONFIG, -1));
 }
 
 static u32 vtpci_modern_find_cap(vtpci dev, u8 cfg_type, struct pci_bar *b)
@@ -364,7 +364,9 @@ static u32 vtpci_modern_find_cap(vtpci dev, u8 cfg_type, struct pci_bar *b)
             virtio_pci_debug("%s: cp 0x%x, cfg_type %d: cap_len %d\n", func_ss, cp, cfg_type, cap_len);
             u32 offset = pci_cfgread(dev->dev, cp + VTPCI_CAP_R_OFFSET, 4);
             u32 length = pci_cfgread(dev->dev, cp + VTPCI_CAP_R_LENGTH, 4);
-            pci_bar_init(dev->dev, b, bar, offset, length);
+            /* skip a capability that names a BAR the device does not implement */
+            if (!pci_bar_init(dev->dev, b, bar, offset, length))
+                continue;
         }
         return cp;
     }

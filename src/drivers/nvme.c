@@ -800,7 +800,10 @@ closure_function(3, 1, boolean, nvme_probe,
         goto free_nvme;
     if (!nvme_init_cq(n, &n->acq, NVME_ACQ_ORDER))
         goto deinit_asq;
-    pci_bar_init(d, &n->bar, NVME_REG_BAR, 0, -1);
+    if (!pci_bar_init(d, &n->bar, NVME_REG_BAR, 0, -1)) {
+        msg_err("%s: failed to map register bar", func_ss);
+        goto deinit_acq;
+    }
     pci_enable_io_and_memory(d);
 
     /* reset controller */
