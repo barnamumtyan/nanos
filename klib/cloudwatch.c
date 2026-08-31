@@ -14,7 +14,13 @@
 #define CW_LOG_NEXT_SEQ_TOK "\"nextSequenceToken\""
 #define CW_LOG_EXP_SEQ_TOK  "\"expectedSequenceToken\""
 
-#define CW_LOG_MAX_ENTRIES  8192
+/* The console log store: a ring of descriptors, one per console line, and a
+   ring of the line text they point into. Both are powers of two, so the
+   monotonic indices mask into a position. */
+#define CW_LOG_MAX_ENTRIES  2048
+#define CW_LOG_REC_MASK     (CW_LOG_MAX_ENTRIES - 1)
+#define CW_LOG_BUF_SIZE     (128 * KB)
+#define CW_LOG_BUF_MASK     (CW_LOG_BUF_SIZE - 1)
 
 declare_closure_struct(1, 1, void, cw_aws_cred_handler,
                        status_handler, complete,
@@ -43,8 +49,16 @@ static struct cw {
     char log_servername[64];
     bytes log_servername_len;
     buffer log_group, log_stream, log_seq_token;
-    vector log_entries;
-    int log_pending;
+    boolean log_enabled;
+    /* Console log store, written by cw_log_write() and read by the send path.
+       log_lock is a leaf: it is never held across an allocation, a send, or
+       anything that can log. */
+    struct spinlock log_lock;
+    char *log_buf;
+    struct cw_log_rec *log_recs;
+    u64 log_desc_head, log_desc_tail;   /* monotonic descriptor indices */
+    u64 log_byte_head, log_byte_tail;   /* monotonic byte indices */
+    u64 log_pending;                    /* records handed to a PutLogEvents in flight */
     closure_struct(connection_handler, log_conn_handler);
     buffer_handler log_out;
     closure_struct(input_buffer_handler, log_in_handler);
@@ -56,11 +70,13 @@ static struct cw {
     struct spinlock lock;
 } cw;
 
-typedef struct cw_log_entry {
+/* One console line: its text sits in the byte ring at [off, off + len),
+   masked, so it may wrap. */
+typedef struct cw_log_rec {
     timestamp t;
-    bytes msg_len;
-    char msg[0];
-} *cw_log_entry;
+    u32 off;
+    u32 len;
+} *cw_log_rec;
 
 static boolean cw_aws_setup(void);
 
@@ -178,12 +194,13 @@ static void cw_connect(sstring server, void (*handler)(const ip_addr_t *server))
     }
 }
 
-static void cw_log_send_async(void)
+/* Number of console lines buffered but not yet handed to a send. */
+static u64 cw_log_buffered(void)
 {
-    if ((cw.log_pending == 0) && (vector_length(cw.log_entries) > 0) &&
-        !timer_is_active(&cw.log_timer))
-        register_timer(kernel_timers, &cw.log_timer, CLOCK_ID_MONOTONIC, seconds(10), false, 0,
-                       (timer_handler)&cw.log_timer_handler);
+    u64 flags = spin_lock_irq(&cw.log_lock);
+    u64 n = cw.log_desc_tail - cw.log_desc_head;
+    spin_unlock_irq(&cw.log_lock, flags);
+    return n;
 }
 
 closure_function(1, 1, void, cw_logstream_vh,
@@ -206,8 +223,8 @@ closure_function(1, 1, void, cw_logstream_vh,
   success:
     spin_lock(&cw.lock);
     cw.log_inited = true;
-    cw_log_send_async();
     spin_unlock(&cw.lock);
+    /* the periodic flush timer (armed in cw_log_setup) ships what has buffered */
 }
 
 closure_function(3, 1, boolean, cw_log_meta_ibh,
@@ -419,6 +436,11 @@ static void cw_log_setup(void)
         cw.log_stream = wrap_string(cw.hostname, cw.hostname_len);
         assert(cw.log_stream != INVALID_ADDRESS);
     }
+    /* The flush timer is the only thing that starts a send, so it runs for as
+       long as logging does, like the metrics timer above. */
+    if (!timer_is_active(&cw.log_timer))
+        register_timer(kernel_timers, &cw.log_timer, CLOCK_ID_MONOTONIC, seconds(10), false,
+                       seconds(10), (timer_handler)&cw.log_timer_handler);
     if (!cw.log_inited) {
         cw.log_servername_len = MIN(rsnprintf(cw.log_servername, sizeof(cw.log_servername),
                                               CLOUDWATCH_LOG_SERVICE_NAME ".%s.amazonaws.com",
@@ -453,7 +475,7 @@ define_closure_function(1, 1, void, cw_aws_setup_complete,
         if (cw.metrics_interval)
             register_timer(kernel_timers, &cw.metrics_timer, CLOCK_ID_MONOTONIC, 0, false,
                            cw.metrics_interval, (timer_handler)&cw.metrics_timer_handler);
-        if (cw.log_entries)
+        if (cw.log_enabled)
             cw_log_setup();
     } else {
         msg_err("CloudWatch setup failed: %v", s);
@@ -599,32 +621,43 @@ closure_func_basic(timer_handler, void, cw_metrics_timer_handler,
     cw_connect(isstring(cw.servername, cw.servername_len), cw_metrics_send);
 }
 
+/* Console driver write(). console_write() calls this while holding the
+   console write_lock, so it does nothing but copy the line into the store
+   under log_lock: it allocates nothing, sends nothing, and logs nothing, and
+   so cannot end up waiting for a lock that is held by something waiting for
+   write_lock. */
 static void cw_log_write(void *d, const char *s, bytes count)
 {
     if (count == 0)
         return;
-    spin_lock(&cw.lock);
-    if (vector_length(cw.log_entries) < CW_LOG_MAX_ENTRIES) {
-        cw_log_entry e = allocate(cw.h, sizeof(*e) + count);
-        if (e != INVALID_ADDRESS) {
-            e->t = kern_now(CLOCK_ID_REALTIME);
-            e->msg_len = count;
-            runtime_memcpy(e->msg, s, count);
-            vector_push(cw.log_entries, e);
-        }
+    if (count > CW_LOG_BUF_SIZE) {      /* keep the tail of a line too long to store whole */
+        s += count - CW_LOG_BUF_SIZE;
+        count = CW_LOG_BUF_SIZE;
     }
-    cw_log_send_async();
-    spin_unlock(&cw.lock);
+    u64 flags = spin_lock_irq(&cw.log_lock);
+    u64 nrecs = cw.log_desc_tail - cw.log_desc_head;
+    u64 nbytes = cw.log_byte_tail - cw.log_byte_head;
+    if ((nrecs < CW_LOG_MAX_ENTRIES) && (count <= CW_LOG_BUF_SIZE - nbytes)) {
+        u32 off = cw.log_byte_tail & CW_LOG_BUF_MASK;
+        u64 first = MIN((u64)count, CW_LOG_BUF_SIZE - off);
+        runtime_memcpy(cw.log_buf + off, s, first);
+        if (first < count)
+            runtime_memcpy(cw.log_buf, s + first, count - first);
+        cw_log_rec r = &cw.log_recs[cw.log_desc_tail & CW_LOG_REC_MASK];
+        r->t = kern_now(CLOCK_ID_REALTIME);
+        r->off = off;
+        r->len = count;
+        cw.log_byte_tail += count;
+        cw.log_desc_tail++;
+    }   /* else the store is full and the line is dropped */
+    spin_unlock_irq(&cw.log_lock, flags);
 }
 
 static void cw_log_connect(const ip_addr_t *server)
 {
-    if (!server ||
-        (tls_connect((ip_addr_t *)server, 443, (connection_handler)&cw.log_conn_handler) < 0)) {
-        spin_lock(&cw.lock);
-        cw_log_send_async();
-        spin_unlock(&cw.lock);
-    }
+    if (server)
+        tls_connect((ip_addr_t *)server, 443, (connection_handler)&cw.log_conn_handler);
+    /* on DNS or connect failure the periodic flush timer retries */
 }
 
 static boolean cw_log_token_get(buffer resp, sstring label)
@@ -645,13 +678,21 @@ static boolean cw_log_token_get(buffer resp, sstring label)
     return false;
 }
 
-static void cw_log_pending_delete(void)
+/* The batch in flight was accepted, so release its records. Nothing else
+   advances the head, which is what lets cw_log_post() read the records it
+   ships without holding log_lock. */
+static void cw_log_ack(void)
 {
     spin_lock(&cw.lock);
-    int log_entries = cw.log_pending;
-    for (int i = 0; i < log_entries; i++)
-        deallocate(cw.h, vector_get(cw.log_entries, i), sizeof(struct cw_log_entry));
-    vector_delete_range(cw.log_entries, 0, log_entries);
+    u64 pending = cw.log_pending;
+    cw.log_pending = 0;
+    u64 flags = spin_lock_irq(&cw.log_lock);
+    u64 bytes = 0;
+    for (u64 i = 0; i < pending; i++)
+        bytes += cw.log_recs[(cw.log_desc_head + i) & CW_LOG_REC_MASK].len;
+    cw.log_desc_head += pending;
+    cw.log_byte_head += bytes;
+    spin_unlock_irq(&cw.log_lock, flags);
     spin_unlock(&cw.lock);
 }
 
@@ -661,15 +702,16 @@ closure_func_basic(value_handler, void, cw_log_vh,
     buffer content = get_string(v, sym(content));
     if (content) {
         if (cw_log_token_get(content, ss(CW_LOG_NEXT_SEQ_TOK))) {
-            cw_log_pending_delete();
+            cw_log_ack();
         } else if (cw_log_token_get(content, ss(CW_LOG_EXP_SEQ_TOK))) {
-            /* resend log entries at the next timer interval */
+            /* keep the batch; log_pending clears on connection close and the
+               periodic timer resends at the next interval */
         } else if (buffer_strstr(content, ss(AWS_ERR_TOKEN_EXPIRED)) >= 0) {
             aws_cred_get(cw.h, init_closure(&cw.aws_cred_handler, cw_aws_cred_handler,
                          (status_handler)&cw.aws_setup_complete));
         } else {
             msg_err("%s: unexpected response %v", func_ss, v);
-            cw_log_pending_delete();
+            cw_log_ack();
         }
     }
     cw.log_resp_recved = true;
@@ -693,9 +735,8 @@ closure_func_basic(input_buffer_handler, boolean, cw_log_in_handler,
         }
     } else {    /* connection closed */
         spin_lock(&cw.lock);
-        cw.log_pending = 0;
+        cw.log_pending = 0;     /* records kept in the store; the timer resends them */
         cw.log_out = 0;
-        cw_log_send_async();
         spin_unlock(&cw.lock);
     }
     return false;
@@ -703,16 +744,25 @@ closure_func_basic(input_buffer_handler, boolean, cw_log_in_handler,
 
 static void cw_log_post(void)
 {
+    /* Take the number of records to ship. They cannot move under us: the
+       producer only writes past the tail, and the head advances in
+       cw_log_ack(), which runs under cw.lock, held across this function. */
+    u64 flags = spin_lock_irq(&cw.log_lock);
+    u64 head = cw.log_desc_head;
+    u64 pending = cw.log_desc_tail - head;
+    spin_unlock_irq(&cw.log_lock, flags);
+    if (pending == 0)
+        return;
     tuple req = allocate_tuple();
     if (req == INVALID_ADDRESS)
-        goto error;
+        return;     /* the periodic flush timer retries */
     set(req, sym(url), alloca_wrap_cstring("/"));
     set(req, sym(host), alloca_wrap_buffer(cw.log_servername, cw.log_servername_len));
     aws_req_set_date(req, little_stack_buffer(16));
     set(req, sym(accept), alloca_wrap_cstring("application/json"));
     set(req, sym(content-type), alloca_wrap_cstring("application/x-amz-json-1.1"));
     boolean success = false;
-    buffer body = allocate_buffer(cw.h, 128);
+    buffer body = allocate_buffer(cw.h, 512);
     if (body == INVALID_ADDRESS)
         goto req_dealloc;
     bprintf(body, "{\"logGroupName\":\"%b\",\"logStreamName\":\"%b\"", cw.log_group, cw.log_stream);
@@ -720,15 +770,14 @@ static void cw_log_post(void)
         bprintf(body, ",\"sequenceToken\":\"%b\"", cw.log_seq_token);
     if (!buffer_write_cstring(body, ",\"logEvents\":["))
         goto req_done;
-    int log_events = vector_length(cw.log_entries);
-    for (int i = 0; i < log_events; i++) {
-        cw_log_entry e = vector_get(cw.log_entries, i);
+    for (u64 i = 0; i < pending; i++) {
+        cw_log_rec r = &cw.log_recs[(head + i) & CW_LOG_REC_MASK];
         if (i > 0)
             push_u8(body, ',');
-        bprintf(body, "{\"timestamp\":%ld,\"message\":\"", msec_from_timestamp(e->t));
-        for (int j = 0; j < e->msg_len; j++) {
+        bprintf(body, "{\"timestamp\":%ld,\"message\":\"", msec_from_timestamp(r->t));
+        for (u32 j = 0; j < r->len; j++) {
             /* Escape JSON special characters. */
-            char c = e->msg[j];
+            char c = cw.log_buf[(r->off + j) & CW_LOG_BUF_MASK];
             switch (c) {
             case '\n':
                 if (!buffer_write_cstring(body, "\\n"))
@@ -776,18 +825,21 @@ static void cw_log_post(void)
                               req, body, cw.log_out);
   req_done:
     if (success)
-        cw.log_pending = log_events;
+        cw.log_pending = pending;
     else
         deallocate_buffer(body);
   req_dealloc:
     deallocate_value(req);
-    if (!success)
-  error:
-        cw_log_send_async();
+    /* on failure the periodic flush timer retries */
 }
 
 static void cw_log_send(void)
 {
+    /* called with cw.lock held */
+    if (cw.log_pending != 0)        /* a PutLogEvents is in flight; wait for its response */
+        return;
+    if (cw_log_buffered() == 0)     /* nothing to ship this interval */
+        return;
     if (!cw.log_out)
         cw_connect(isstring(cw.log_servername, cw.log_servername_len), cw_log_connect);
     else
@@ -804,8 +856,7 @@ closure_func_basic(connection_handler, input_buffer_handler, cw_log_conn_handler
         cw_log_post();
         ibh = (input_buffer_handler)&cw.log_in_handler;
     } else {
-        cw_log_send_async();
-        ibh = INVALID_ADDRESS;
+        ibh = INVALID_ADDRESS;      /* the periodic flush timer retries */
     }
     spin_unlock(&cw.lock);
     return ibh;
@@ -860,14 +911,19 @@ int init(status_handler complete)
         cw.log_stream = get_string(logging, sym(log_stream));
         cw.log_seq_token = allocate_buffer(cw.h, 64);
         assert(cw.log_seq_token != INVALID_ADDRESS);
-        cw.log_entries = allocate_vector(cw.h, CW_LOG_MAX_ENTRIES);
-        assert(cw.log_entries != INVALID_ADDRESS);
+        cw.log_buf = allocate(cw.h, CW_LOG_BUF_SIZE);
+        assert(cw.log_buf != INVALID_ADDRESS);
+        cw.log_recs = allocate(cw.h, CW_LOG_MAX_ENTRIES * sizeof(struct cw_log_rec));
+        assert(cw.log_recs != INVALID_ADDRESS);
+        spin_lock_init(&cw.log_lock);
+        cw.log_enabled = true;
         init_closure_func(&cw.log_conn_handler, connection_handler, cw_log_conn_handler);
         init_closure_func(&cw.log_in_handler, input_buffer_handler, cw_log_in_handler);
         cw.log_resp_parser = allocate_http_parser(cw.h, false,
                                                   init_closure_func(&cw.log_vh, value_handler,
                                                                           cw_log_vh));
         assert(cw.log_resp_parser != INVALID_ADDRESS);
+        init_timer(&cw.log_timer);
         init_closure_func(&cw.log_timer_handler, timer_handler, cw_log_timer_handler);
         cw.log_driver.write = cw_log_write;
         cw.log_driver.name = ss("cloudwatch");
