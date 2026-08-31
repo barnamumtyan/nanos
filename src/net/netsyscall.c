@@ -426,7 +426,7 @@ static void netsock_tcp_close(netsock s, struct tcp_pcb *tcp_lw)
 {
     netsock_lock(s);
     if (s->info.tcp.state != TCP_SOCK_UNDEFINED) {
-        tcp_close(tcp_lw);
+        tcp_close_locked(tcp_lw);   /* called with the pcb lock held */
         tcp_arg(tcp_lw, 0);
         s->info.tcp.state = TCP_SOCK_UNDEFINED;
     }
