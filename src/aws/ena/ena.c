@@ -1498,8 +1498,19 @@ static int ena_set_queues_placement_policy(struct ena_adapter *adapter,
     struct ena_llq_configurations *llq_default_configurations)
 {
     struct ena_com_dev *ena_dev = adapter->ena_dev;
-    int rc = ena_com_config_dev_mode(ena_dev, llq, llq_default_configurations);
+    int rc;
 
+    /* LLQ writes transmit descriptors, and the head of each packet, through
+       the device memory BAR. A device that advertises LLQ without
+       implementing that BAR has to be driven in host placement instead. */
+    if (ena_dev->mem_bar == NULL) {
+        ena_trace(NULL, ENA_WARNING,
+                  "LLQ is advertised as supported but device doesn't expose mem bar. "
+                  "Fallback to host mode policy.\n");
+        ena_dev->tx_mem_queue_type = ENA_ADMIN_PLACEMENT_POLICY_HOST;
+        return 0;
+    }
+    rc = ena_com_config_dev_mode(ena_dev, llq, llq_default_configurations);
     if (unlikely(rc)) {
         ena_trace(NULL, ENA_ALERT,
                   "Failed to configure device mode, fallback to host mode policy\n");
