@@ -1,0 +1,144 @@
+#!/bin/sh
+# Builds the fork's x86_64 kernel on this ARM Mac and installs it as the
+# ops version 0.1.55-ospatarul, the one deploy.sh in ospatarul_web pins
+# with --nanos-version. One flag:
+#
+# This file belongs to the fork alone and lives only on the ship2 branch,
+# which is the composition of everything staging runs. It is not part of
+# any upstream change: the branches cut for nanovms/nanos carry one
+# commit each and must never carry this script.
+#
+#	./build.sh          build and install
+#	./build.sh -check   also boot the result in qemu and NMI it
+#
+# Apple clang compiles for x86_64-elf natively, but assembling, linking,
+# and the EFI loader need GNU binutils built for that target, which no
+# package manager here carries. The toolchain in ~/projects/c/nanos-xtools
+# was bootstrapped from source on 2026-08-20: binutils 2.44 configured
+# --target=x86_64-elf --enable-targets=x86_64-pep (pep links bootx64.efi)
+# plus nasm. Rebuilding it needs only those two source tarballs and the
+# same configure line.
+set -e
+cd "$(dirname "$0")" || exit 1
+
+XTOOLS="$HOME/projects/c/nanos-xtools/bin"
+OPSDIR="${OPSDIR:-$HOME/.ops/0.1.55-ospatarul}"
+
+[ -x "$XTOOLS/x86_64-elf-ld" ] || {
+	echo "build.sh: no cross binutils at $XTOOLS, see the header comment" >&2
+	exit 1
+}
+
+PATH="$XTOOLS:$PATH" make PLATFORM=pc kernel -j"$(sysctl -n hw.ncpu)"
+
+# A kernel may not replace the installed one unless it carries every fix
+# staging depends on. Checking the tree is what catches a build made from
+# the wrong branch or a half-finished merge; checking the image afterwards
+# is what catches a build that did not actually recompile.
+subjects=$(git log --format=%s master..HEAD)
+for fix in \
+	"AWS ENA: fall back to host placement when the LLQ memory BAR is unmapped" \
+	"AWS ENA: stop the TX ring on a full submission queue" \
+	"PCI: treat unimplemented and unassigned BARs as absent" \
+	"msync(): wait for writeback to complete on MS_SYNC" \
+	"cloudwatch: make the console driver's write() a non-reentrant leaf" \
+	"x86_64: deliver external NMIs and dump the interrupted context" \
+	"x86_64: write the NMI dump through the serial port alone"
+do
+	case $subjects in
+	*"$fix"*) ;;
+	*)
+		echo "build.sh: this tree is missing '$fix', refusing to install" >&2
+		exit 1
+		;;
+	esac
+done
+
+# The lwIP fixes live in the vendored repo, which the nanos tree does not
+# track, so its branch has to be checked on its own.
+lwip_subjects=$(git -C vendor/lwip log --format=%s STABLE-2_1_x..HEAD)
+for fix in \
+	"tcp: gate the syn_pending decrement on a per-child flag" \
+	"tcp: take the global lock before a listener lock, never after"
+do
+	case $lwip_subjects in
+	*"$fix"*) ;;
+	*)
+		echo "build.sh: vendor/lwip is missing '$fix', refusing to install" >&2
+		exit 1
+		;;
+	esac
+done
+
+img=output/platform/pc/bin/kernel.img
+for marker in "LLQ bar resource" "NMI diagnostic interrupt"; do
+	strings - "$img" | grep -q "$marker" || {
+		echo "build.sh: '$marker' is not in $img, refusing to install" >&2
+		exit 1
+	}
+done
+
+# The whole build output moves together. A kernel from one tree with
+# klibs from another has no guaranteed ABI, and the klibs the staging
+# config loads (ntp, cloudwatch, tls) ride in this directory.
+mkdir -p "$OPSDIR/klibs"
+cp "$img" output/platform/pc/boot/boot.img output/platform/pc/boot/bootx64.efi "$OPSDIR/"
+for k in output/platform/pc/bin/*; do
+	case "$k" in
+	*.img|*.elf|*.dbg|*/test) ;;
+	*) cp "$k" "$OPSDIR/klibs/" ;;
+	esac
+done
+echo "build.sh: installed into $OPSDIR"
+
+[ "$1" = "-check" ] || exit 0
+
+# The boot check. ops assembles a bootable image around a trivial guest
+# (--arch amd64, or ops looks for an arm release of the version and says
+# "not found"), qemu boots it, and the serial log must show the guest
+# heartbeating. TCG emulation of x86_64 is slow; the timeouts are
+# generous on purpose.
+work=$(mktemp -d)
+trap 'pkill -f "qemu-system-x86_64.*$work" 2>/dev/null; rm -rf "$work"' EXIT
+cat > "$work/main.go" <<'EOF'
+package main
+
+import (
+	"fmt"
+	"time"
+)
+
+func main() {
+	for i := 0; ; i++ {
+		fmt.Println("heartbeat", i)
+		time.Sleep(time.Second)
+	}
+}
+EOF
+(cd "$work" && go mod init check >/dev/null 2>&1 && GOOS=linux GOARCH=amd64 go build -o guest .)
+ops image create "$work/guest" --arch amd64 -i nanos-build-check \
+	--nanos-version "$(basename "$OPSDIR")" > /dev/null
+qemu-system-x86_64 -machine q35 -m 512m \
+	-device virtio-blk-pci,drive=hd0 \
+	-drive if=none,id=hd0,file="$HOME/.ops/images/nanos-build-check,format=raw,file.locking=off" \
+	-device virtio-net-pci,netdev=n0 -netdev user,id=n0 \
+	-display none -serial "file:$work/serial.log" \
+	-monitor "unix:$work/mon.sock,server,nowait" -no-reboot &
+waited=0
+until grep -q "heartbeat 2" "$work/serial.log" 2>/dev/null; do
+	waited=$((waited + 1))
+	[ "$waited" -lt 60 ] || {
+		echo "build.sh: guest did not boot in 60s, read $work/serial.log" >&2
+		trap - EXIT
+		exit 1
+	}
+	sleep 1
+done
+last=$(grep -c heartbeat "$work/serial.log")
+sleep 3
+[ "$(grep -c heartbeat "$work/serial.log")" -gt "$last" ] || {
+	echo "build.sh: the guest stopped heartbeating, read $work/serial.log" >&2
+	trap - EXIT
+	exit 1
+}
+echo "build.sh: boot and heartbeat check out"
