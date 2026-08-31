@@ -4,6 +4,7 @@
 #include <apic.h>
 #include <symtab.h>
 #include <drivers/acpi.h>
+#include <drivers/console.h>
 
 //#define INT_DEBUG
 #ifdef INT_DEBUG
@@ -176,6 +177,21 @@ void common_handler()
     context ctx = get_current_context(ci);
     context_frame f = ctx->frame;
     int i = f[FRAME_VECTOR];
+
+    /* A diagnostic NMI is asked for to inspect a machine that is already
+       hung, and a hung machine may hold the console lock, so break the lock
+       before printing: torn output beats none. The vector is handled here
+       rather than through the normal dispatch, which ends in
+       context_schedule_return() for a thread context and would resume the
+       thread from this frame -- a frame holding a kernel RIP whenever the
+       NMI landed in the kernel. Return to the interrupted instruction
+       instead, as the spurious vector below does, and send no EOI. */
+    if (i == 2) {
+        console_force_unlock();
+        rputs("\nNMI diagnostic interrupt\n");
+        dump_context(ctx);
+        frame_return(f);        /* direct return, no EOI */
+    }
 
     if (i >= n_interrupt_vectors) {
         console("\nexception for invalid interrupt vector\n");
