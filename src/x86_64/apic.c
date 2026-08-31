@@ -178,7 +178,12 @@ void apic_enable(void)
     /* enable spurious interrupts */
     apic_write(APIC_SPURIOUS, APIC_SW_ENABLE | spurious_int_vector);
     apic_write(APIC_LVT_LINT0, APIC_DISABLE);
-    apic_write(APIC_LVT_LINT1, APIC_DISABLE);
+    /* LINT1 is the external NMI pin. Masking it drops the NMIs a hypervisor
+       injects on demand (the qemu monitor's "nmi" command, EC2's
+       SendDiagnosticInterrupt), which are the only way to ask a hung guest
+       where it is executing; common_handler() dumps the interrupted context
+       for vector 2 and resumes. */
+    apic_write(APIC_LVT_LINT1, APIC_NMI);
 
     /* set up error interrupt */
     apic_write(APIC_LVT_ERR, lvt_err_irq);

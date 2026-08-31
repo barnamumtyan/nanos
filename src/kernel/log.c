@@ -1,4 +1,5 @@
 #include <kernel.h>
+#include <drivers/console.h>
 #include <storage.h>
 
 #define KLOG_BUF_SIZE       KLOG_DUMP_SIZE
@@ -56,6 +57,8 @@ static struct {
 
 void klog_write(const char *s, bytes count)
 {
+    if (nmi_dumping)    /* the dump must not wait for klog.lock either */
+        return;
     if (count > KLOG_BUF_SIZE) {
         /* Copy the last KLOG_BUF_SIZE bytes only. */
         s += count - KLOG_BUF_SIZE;
