@@ -5,6 +5,12 @@
 
 static boolean inited;
 
+/* Set while a diagnostic NMI dumps the interrupted context. The dump has to
+   reach the console of a machine that is already stuck, and the CPU it
+   interrupted may hold write_lock or a driver's own lock, so while this is set
+   the console is written through the serial port alone. */
+volatile boolean nmi_dumping = false;
+
 void serial_console_write(void *d, const char *s, bytes count)
 {
     for (; count--; s++) {
@@ -26,7 +32,7 @@ void attach_console_driver(struct console_driver *driver)
 
 void console_write(const char *s, bytes count)
 {
-    if (!inited) {
+    if (nmi_dumping || !inited) {
         while (count-- > 0)
             serial_putchar(*s++);
         return;

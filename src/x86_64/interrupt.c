@@ -187,6 +187,7 @@ void common_handler()
        NMI landed in the kernel. Return to the interrupted instruction
        instead, as the spurious vector below does, and send no EOI. */
     if (i == 2) {
+        nmi_dumping = true;     /* the dump goes straight to the serial port */
         console_force_unlock();
         rputs("\nNMI diagnostic interrupt\n");
         dump_context(ctx);
@@ -365,6 +366,12 @@ void set_ist(struct cpuinfo_machine *cpu, int i, u64 sp)
     write_tss_u64(cpu, 0x24 + (i - 1) * 8, sp);
 }
 
+/* An NMI otherwise falls through to the context fault handler and is
+   silently absorbed. Hypervisors can inject one on demand (e.g. EC2
+   SendDiagnosticInterrupt), which makes it the only way to ask a hung
+   guest where it is executing: dump the interrupted context to the
+   console and resume, so a diagnostic NMI on a healthy machine is
+   harmless. */
 void init_interrupts(kernel_heaps kh)
 {
     heap general = heap_general(kh);
