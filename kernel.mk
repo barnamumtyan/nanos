@@ -96,6 +96,18 @@ cmd_version=	$(MKDIR) $(dir $@); ( $(ECHO) "\#include <runtime.h>"; $(ECHO) "con
 
 include ../../klib/klib.mk
 
+# Defined before rules.mk so that they are the first matching pattern rules
+# for these objects: the generic rule there matches them too, as soon as a
+# dependency file exists, and would build them with the kernel flags -- no
+# -DKLIB, no -fPIC, no klib include path -- on every incremental build.
+$(OBJDIR)/klib/%.o: $(KLIB_DIR)/%.c $(GENHEADERS)
+	@$(MKDIR) $(dir $@)
+	$(call cmd,klib_cc)
+
+$(OBJDIR)/vendor/mbedtls/%.o: $(MBEDTLS_DIR)/%.c $(GENHEADERS)
+	@$(MKDIR) $(dir $@)
+	$(call cmd,klib_cc)
+
 include ../../rules.mk
 
 .PHONY: mkfs vdsogen boot kernel kernel.dis target image
@@ -188,11 +200,3 @@ $(KLIB_SYMS): $(KLIB_BINARIES)
 	$(Q) $(SED) -i.bak -n 'G; s/\n/&&/; /^\([^\n]*\n\).*\n\1/d; s/\n//; h; P' $(KLIB_SYMS)
 # delete linker script backup file
 	$(Q) $(RM) $(KLIB_SYMS).bak
-
-$(OBJDIR)/klib/%.o: $(KLIB_DIR)/%.c $(GENHEADERS)
-	@$(MKDIR) $(dir $@)
-	$(call cmd,klib_cc)
-
-$(OBJDIR)/vendor/mbedtls/%.o: $(MBEDTLS_DIR)/%.c $(GENHEADERS)
-	@$(MKDIR) $(dir $@)
-	$(call cmd,klib_cc)
