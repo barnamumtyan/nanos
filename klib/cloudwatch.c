@@ -472,7 +472,9 @@ define_closure_function(1, 1, void, cw_aws_setup_complete,
                                           isstring(cw.region, cw.region_len)),
                                 sizeof(cw.servername));
         bound(retry_backoff) = seconds(1);
-        if (cw.metrics_interval)
+        /* This completion also runs after a credential refresh, and the log
+           path starts one without stopping the metrics timer first. */
+        if (cw.metrics_interval && !timer_is_active(&cw.metrics_timer))
             register_timer(kernel_timers, &cw.metrics_timer, CLOCK_ID_MONOTONIC, 0, false,
                            cw.metrics_interval, (timer_handler)&cw.metrics_timer_handler);
         if (cw.log_enabled)
