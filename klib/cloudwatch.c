@@ -36,6 +36,10 @@ static struct cw {
     heap h;
     char region[16], hostname[64], servername[64];
     bytes region_len, hostname_len, servername_len;
+    /* The three credentials are one unit: a refresh replaces all of them
+       under cred_lock, and a request copies all of them out under it. The
+       lock is a leaf, held across nothing but those copies. */
+    struct spinlock cred_lock;
     char access_key[32], secret[64], token[2 * KB];
     bytes access_key_len, secret_len, token_len;
     closure_struct(cw_aws_cred_handler, aws_cred_handler);
@@ -114,30 +118,30 @@ define_closure_function(1, 1, void, cw_aws_cred_handler,
         s = timm("result", "failed to get AWS credentials");
         goto done;
     }
-    bytes len = buffer_length(cred->access_key);
-    if (len <= sizeof(cw.access_key)) {
-        buffer_read(cred->access_key, cw.access_key, len);
-        cw.access_key_len = len;
-    } else {
-        s = timm("result", "invalid AWS access key length %ld", len);
+    bytes access_key_len = buffer_length(cred->access_key);
+    bytes secret_len = buffer_length(cred->secret);
+    bytes token_len = buffer_length(cred->token);
+    if (access_key_len > sizeof(cw.access_key)) {
+        s = timm("result", "invalid AWS access key length %ld", access_key_len);
         goto done;
     }
-    len = buffer_length(cred->secret);
-    if (len <= sizeof(cw.secret)) {
-        buffer_read(cred->secret, cw.secret, len);
-        cw.secret_len = len;
-    } else {
-        s = timm("result", "invalid AWS secret length %ld", len);
+    if (secret_len > sizeof(cw.secret)) {
+        s = timm("result", "invalid AWS secret length %ld", secret_len);
         goto done;
     }
-    len = buffer_length(cred->token);
-    if (len <= sizeof(cw.token)) {
-        buffer_read(cred->token, cw.token, len);
-        cw.token_len = len;
-        s = STATUS_OK;
-    } else {
-        s = timm("result", "invalid AWS token length %ld", len);
+    if (token_len > sizeof(cw.token)) {
+        s = timm("result", "invalid AWS token length %ld", token_len);
+        goto done;
     }
+    spin_lock(&cw.cred_lock);
+    buffer_read(cred->access_key, cw.access_key, access_key_len);
+    cw.access_key_len = access_key_len;
+    buffer_read(cred->secret, cw.secret, secret_len);
+    cw.secret_len = secret_len;
+    buffer_read(cred->token, cw.token, token_len);
+    cw.token_len = token_len;
+    spin_unlock(&cw.cred_lock);
+    s = STATUS_OK;
   done:
     apply(bound(complete), s);
 }
@@ -145,19 +149,36 @@ define_closure_function(1, 1, void, cw_aws_cred_handler,
 static boolean cw_aws_req_send(sstring service, sstring target, tuple req, buffer body,
                                buffer_handler out)
 {
+    /* Sign and send with a private copy of the credentials. A refresh can
+       complete on another processor while this runs, and a signature made
+       with the new access key and the old secret is refused as invalid. */
+    char access_key[sizeof(cw.access_key)], secret[sizeof(cw.secret)];
+    buffer token = allocate_buffer(cw.h, sizeof(cw.token));
+    if (token == INVALID_ADDRESS)
+        return false;
+    spin_lock(&cw.cred_lock);
+    bytes access_key_len = cw.access_key_len, secret_len = cw.secret_len;
+    runtime_memcpy(access_key, cw.access_key, access_key_len);
+    runtime_memcpy(secret, cw.secret, secret_len);
+    runtime_memcpy(buffer_ref(token, 0), cw.token, cw.token_len);
+    buffer_produce(token, cw.token_len);
+    spin_unlock(&cw.cred_lock);
+    boolean success = false;
     set(req, sym(x-amz-target), alloca_wrap_sstring(target));
     buffer auth = aws_req_sign(cw.h, isstring(cw.region, cw.region_len), service, ss("POST"),
-                               req, body, isstring(cw.access_key, cw.access_key_len),
-                               isstring(cw.secret, cw.secret_len));
+                               req, body, isstring(access_key, access_key_len),
+                               isstring(secret, secret_len));
     if (!auth)
-        return false;
+        goto done;
     set(req, sym(Authorization), auth);
-    set(req, sym(x-amz-security-token), alloca_wrap_buffer(cw.token, cw.token_len));
+    set(req, sym(x-amz-security-token), token);
     status s = http_request(cw.h, out, HTTP_REQUEST_METHOD_POST, req, body);
-    boolean success = is_ok(s);
+    success = is_ok(s);
     if (!success)
         timm_dealloc(s);
     deallocate_buffer(auth);
+  done:
+    deallocate_buffer(token);
     return success;
 }
 
@@ -935,6 +956,7 @@ int init(status_handler complete)
     }
     if (!cw_config_empty) {
         spin_lock_init(&cw.lock);
+        spin_lock_init(&cw.cred_lock);
         init_closure(&cw.aws_setup_complete, cw_aws_setup_complete, seconds(1));
         if (!cw_aws_setup())
             return KLIB_INIT_FAILED;
