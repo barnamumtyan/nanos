@@ -460,7 +460,7 @@ buffer aws_req_sign(heap h, sstring region, sstring service, sstring method,
         goto free_auth;
 
     /* Replace the last ';' character from the signed header list with a comma. */
-    *(char *)buffer_ref(can_req, buffer_length(can_req) - 1) = ',';
+    *(char *)buffer_ref(auth, buffer_length(auth) - 1) = ',';
 
     if (!buffer_write_cstring(auth, " Signature="))
         goto free_auth;
