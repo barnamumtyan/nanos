@@ -106,6 +106,13 @@ static inline timestamp now(clock_id id)
                     func_ss, t, last_raw, __vdso_dat->base_freq);
             t = last_raw;
         }
+        /* Applies to every clock id, including monotonic. The freq
+           adjustment above is measured from last_raw, so it is discarded
+           every time last_raw is re-based; carrying it here is what keeps
+           the monotonic timeline continuous across a re-base. Realtime is
+           unaffected: it used to receive this term through rtc_offset and
+           now receives it through the monotonic value it builds on. */
+        t += __vdso_dat->mono_offset;
         switch (id) {
         case CLOCK_ID_REALTIME:
         case CLOCK_ID_REALTIME_COARSE:
@@ -134,6 +141,7 @@ void rtc_settimeofday(u64 seconds);
 static inline void reset_clock_vdso_dat()
 {
     __vdso_dat->last_raw = 0;
+    __vdso_dat->mono_offset = 0;
     __vdso_dat->base_freq = 0;
     __vdso_dat->slew_freq = 0;
     __vdso_dat->slew_start = 0;

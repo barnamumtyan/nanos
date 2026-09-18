@@ -14,6 +14,7 @@
 #ifndef BUILD_VDSO
 VVAR_DEF(struct vdso_dat_struct, vdso_dat) = {
     .rtc_offset = 0,
+    .mono_offset = 0,
     .pvclock_offset = 0,
     .clock_src = VDSO_CLOCK_SYSCALL
 };
