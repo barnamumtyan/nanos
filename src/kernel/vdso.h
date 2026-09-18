@@ -14,6 +14,8 @@ struct vdso_dat_struct {
     u64 pvclock_offset;
     volatile word vdso_gen;
     timestamp last_raw; /* time at which last_drift has been calculated */
+    s64 mono_offset;    /* accumulated freq adjustment, carried across re-baselines
+                           so that the monotonic clock never steps back */
     s64 base_freq;      /* frequency error adjustment */
     s64 slew_freq;      /* slewing frequency */
     timestamp slew_start;

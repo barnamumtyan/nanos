@@ -33,11 +33,20 @@ timestamp kern_now(clock_id id)
 closure_func_basic(timer_handler, void, clock_raw_update_func,
                    u64 expiry, u64 overruns)
 {
-    /* Periodically update last_raw to avoid numerical errors from big intervals */
+    /* Periodically update last_raw to avoid numerical errors from big intervals.
+       The adjustment accrued since the last re-base must move to mono_offset and
+       not to rtc_offset: rtc_offset is added for CLOCK_ID_REALTIME alone, so
+       banking it there drops the term from the monotonic timeline and steps
+       monotonic back by (now - last_raw) * base_freq -- every 30 seconds, and
+       again on every NTP frequency update. A caller timing a short interval
+       across the step gets a negative duration. Found 2026-09-16 on staging:
+       litestream's sync path handed one to a prometheus counter, which panics
+       on a negative value ("counter cannot decrease in value"), and the
+       unikernel died with the process. */
     if (__vdso_dat->base_freq) {
         timestamp t = kern_now(CLOCK_ID_MONOTONIC_RAW);
         vdso_update_gen();
-        __vdso_dat->rtc_offset += ((s64)(t - __vdso_dat->last_raw) *
+        __vdso_dat->mono_offset += ((s64)(t - __vdso_dat->last_raw) *
             __vdso_dat->base_freq) >> CLOCK_FP_BITS;
         __vdso_dat->last_raw = t;
         vdso_update_gen();
@@ -56,7 +65,8 @@ void clock_set_freq(s64 freq)
 {
     timestamp here = now(CLOCK_ID_MONOTONIC_RAW);
     vdso_update_gen();
-    __vdso_dat->rtc_offset += ((s64)(here - __vdso_dat->last_raw) * __vdso_dat->base_freq) >> CLOCK_FP_BITS;
+    /* mono_offset, not rtc_offset -- see clock_raw_update_func above. */
+    __vdso_dat->mono_offset += ((s64)(here - __vdso_dat->last_raw) * __vdso_dat->base_freq) >> CLOCK_FP_BITS;
     __vdso_dat->base_freq = freq;
     __vdso_dat->last_raw = here;
     vdso_update_gen();
