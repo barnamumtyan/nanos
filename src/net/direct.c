@@ -17,6 +17,12 @@ typedef struct direct {
     struct list conn_head;
     closure_struct(thunk, receive_service);
     u32 receive_service_scheduled;
+    /* A scheduled or running receive service holds a reference, so a
+       connection closing under the service cannot free the direct out from
+       under it. The last release does what direct_dealloc used to do
+       inline. */
+    struct refcount refcount;
+    closure_struct(thunk, free);
 } *direct;
 
 #define DIRECT_CONN_RECEIVE_QUEUE_SIZE 1024
@@ -55,14 +61,11 @@ closure_func_basic(thunk, void, direct_receive_service)
                 tcp_arg(dc->p, 0);
                 tcp_close(dc->p);
                 tcp_unlock(dc->p);
-                boolean done = direct_conn_closed(dc);
-                if (done)
-                    return;
+                direct_conn_closed(dc);
                 continue;
             }
             dc->receive_bh = bh;
         }
-        boolean client = (d->p == 0);
         input_buffer_handler ibh = dc->receive_bh;
         while (true) {
             struct pbuf *p = dequeue(dc->receive_queue);
@@ -89,20 +92,41 @@ closure_func_basic(thunk, void, direct_receive_service)
                     tcp_unlock(dc->p);
                 }
                 pbuf_free(p);
-                if (done) {
-                    if (client)
-                        return;
-                    break;
-                }
-            } else {
-                boolean done = direct_conn_closed(dc);
                 if (done)
-                    return;
+                    break;
+            } else {
+                direct_conn_closed(dc);
                 break;
             }
         }
     }
     spin_unlock(&d->conn_lock);
+    refcount_release(&d->refcount);
+}
+
+/* The last reference goes away here, which for a client connection is after
+   the receive service that closed it has let go of the lock. */
+closure_func_basic(thunk, void, direct_free)
+{
+    direct d = struct_from_closure(direct, free);
+    if (d->p) {
+        tcp_lock(d->p);
+        tcp_arg(d->p, 0);
+        tcp_close(d->p);
+        tcp_unlock(d->p);
+        tcp_unref(d->p);
+    }
+    deallocate(d->h, d, sizeof(struct direct));
+}
+
+/* Scheduling the service takes the reference that the service run releases,
+   so the closure queued here always has a direct to run against. */
+static void direct_schedule_receive(direct d)
+{
+    if (compare_and_swap_32(&d->receive_service_scheduled, 0, 1)) {
+        refcount_reserve(&d->refcount);
+        async_apply((thunk)&d->receive_service);
+    }
 }
 
 static direct direct_alloc(heap h, connection_handler ch)
@@ -121,23 +145,18 @@ static direct direct_alloc(heap h, connection_handler ch)
     list_init(&d->conn_head);
     init_closure_func(&d->receive_service, thunk, direct_receive_service);
     d->receive_service_scheduled = 0;
+    init_refcount(&d->refcount, 1, init_closure_func(&d->free, thunk, direct_free));
     d->new = ch;
     tcp_arg(d->p, d);
     tcp_ref(d->p);
     return d;
 }
 
-/* lwIP locked on entry */
+/* lwIP locked on entry. Drops the reference the direct is created with; the
+   object goes away here unless a receive service still holds one. */
 static void direct_dealloc(direct d)
 {
-    if (d->p) {
-        tcp_lock(d->p);
-        tcp_arg(d->p, 0);
-        tcp_close(d->p);
-        tcp_unlock(d->p);
-        tcp_unref(d->p);
-    }
-    deallocate(d->h, d, sizeof(struct direct));
+    refcount_release(&d->refcount);
 }
 
 /* lwIP locked on entry */
@@ -265,8 +284,7 @@ closure_func_basic(buffer_handler, status, direct_conn_send,
 static void direct_conn_enqueue(direct_conn dc, struct pbuf *p)
 {
     assert(enqueue(dc->receive_queue, p));
-    if (compare_and_swap_32(&dc->d->receive_service_scheduled, 0, 1))
-        async_apply((thunk)&dc->d->receive_service);
+    direct_schedule_receive(dc->d);
 }
 
 err_t direct_conn_input(void *z, struct tcp_pcb *pcb, struct pbuf *p, err_t err)
@@ -319,8 +337,7 @@ static direct_conn direct_conn_alloc(direct d, struct tcp_pcb *pcb)
     spin_lock(&d->conn_lock);
     list_insert_before(&d->conn_head, &dc->l);
     spin_unlock(&d->conn_lock);
-    if (compare_and_swap_32(&d->receive_service_scheduled, 0, 1))
-        async_apply((thunk)&d->receive_service);
+    direct_schedule_receive(d);
     return dc;
   fail_dealloc:
     deallocate(d->h, dc, sizeof(struct direct_conn));
