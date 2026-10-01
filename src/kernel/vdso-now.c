@@ -93,13 +93,17 @@ vdso_now(clock_id id)
             _now = vdso_get_now_fn(__vdso_dat->clock_src)();
             if (id == CLOCK_ID_MONOTONIC_RAW)
                 break;
-            _off = clock_freq_adjust(_now - __vdso_dat->last_raw);
+            /* mono_offset as in now(): without it the user monotonic clock
+               still steps back at every re-base of last_raw. */
+            _off = __vdso_dat->mono_offset;
+            _off += clock_freq_adjust(_now - __vdso_dat->last_raw);
             break;
 
         case CLOCK_ID_REALTIME:
         case CLOCK_ID_REALTIME_COARSE:
             _now = vdso_get_now_fn(__vdso_dat->clock_src)();
             _off = __vdso_dat->rtc_offset;
+            _off += __vdso_dat->mono_offset;
             _ival = _now - __vdso_dat->last_raw;
             _off += clock_freq_adjust(_ival);
             _off += clock_phase_adjust(_now, _ival);

@@ -93,21 +93,27 @@ static inline timestamp timer_expiry(timer t)
     timestamp expiry = t->expiry;
 
 #if defined(KERNEL) || defined(BUILD_VDSO)
+    if (t->id == CLOCK_ID_MONOTONIC_RAW)
+        return expiry;
+    boolean realtime = t->id == CLOCK_ID_REALTIME || t->id == CLOCK_ID_REALTIME_COARSE;
     u64 gen;
     do {
         gen = __vdso_dat->vdso_gen & ~1;
-        s64 interval = expiry - __vdso_dat->last_raw;
-        switch (t->id) {
-        case CLOCK_ID_MONOTONIC_RAW:
-            return expiry;
-        case CLOCK_ID_REALTIME:
-        case CLOCK_ID_REALTIME_COARSE:
+        /* The inverse of now(): take off the constant offsets first, so that
+           the interval the adjustments are measured over is an interval of
+           raw time from last_raw. Measured from a realtime value it spans
+           the whole epoch and clock_freq_adjust() overflows. mono_offset
+           must come off for every clock id that now() adds it to, or the
+           timer fires late by the whole accrued frequency adjustment. Start
+           again from t->expiry on every pass, so a retry after a vdso_gen
+           change does not take the offsets off twice. */
+        expiry = t->expiry;
+        if (realtime)
             expiry -= __vdso_dat->rtc_offset;
+        expiry -= __vdso_dat->mono_offset;
+        s64 interval = expiry - __vdso_dat->last_raw;
+        if (realtime)
             expiry -= clock_phase_adjust(expiry, interval);
-            break;
-        default:
-            break;
-        }
         expiry -= clock_freq_adjust(interval);
         smp_read_barrier();
     } while (gen != __vdso_dat->vdso_gen);
