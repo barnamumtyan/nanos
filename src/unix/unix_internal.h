@@ -297,13 +297,14 @@ typedef struct pending_fault {
         PENDING_FAULT_FILEBACKED,
         PENDING_FAULT_CUSTOM,
     } type;
-    void *page_kvirt;
+    range page_kvirt;    /* kernel virtual range of the memory the fault is waiting for */
     union {
         struct {
         } anonymous;
         struct {
             pagecache_node pn;
             u64 node_offset;
+            u64 size;   /* preferred size of the memory to get from the page cache */
             closure_struct(pagecache_page_handler, demand_file_page);
             boolean private_page;
         } filebacked;
@@ -517,6 +518,7 @@ struct syscall;
 typedef struct process {
     unix_heaps        uh;       /* non-thread-specific */
     int               pid;
+    u32               uid, gid;
     void             *brk;
     u64               heap_base;
     u64               vdso_base;
@@ -832,6 +834,7 @@ boolean unix_timers_init(unix_heaps uh);
 #define vmap_unlock(p) spin_unlock_irq(&(p)->vmap_lock, _savedflags)
 
 extern sysreturn syscall_ignore();
+sysreturn getgid();
 status do_demand_page(process p, context ctx, u64 vaddr, vmap vm, boolean *done);
 void demand_page_done(context ctx, u64 vaddr, status s);
 vmap vmap_from_vaddr(process p, u64 vaddr);
