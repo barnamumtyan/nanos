@@ -33,7 +33,7 @@
 #define FREE_PROCESS_CONTEXT_QUEUE_SIZE 8
 
 /* per-cpu queue */
-#define CPU_QUEUE_SIZE 512
+#define CPU_QUEUE_SIZE 4096
 
 /* general scheduling queues */
 #define BHQUEUE_SIZE       8192

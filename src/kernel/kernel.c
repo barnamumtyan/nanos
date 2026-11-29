@@ -11,6 +11,10 @@ const sstring context_type_strings[CONTEXT_TYPE_MAX] = {
 
 BSS_RO_AFTER_INIT struct kvmem kvmem;
 
+#ifdef CONTEXT_FREE_STATS
+struct context_free_stats context_free_stats;
+#endif
+
 struct mm_stats mm_stats;
 
 #ifdef __riscv
@@ -91,22 +95,39 @@ define_closure_function(2, 0, void, free_kernel_context,
                         queue, free_ctx_q, boolean, queued)
 {
     kernel_context kc = struct_from_field(closure_self(), kernel_context, free);
-
-    /* The final release may happen while running in the context (and on the
-       context stack), so defer the return to free list until after the
-       context switch (runloop). */
+    context c = &kc->context;
     cpuinfo ci = current_cpu();
-    if (!bound(queued)) {
-        bound(queued) = true;
-        assert(enqueue_irqsafe(ci->cpu_queue, closure_self()));
+
+    /* Second call, from the runloop: return the context to the free list. */
+    if (bound(queued)) {
+        bound(queued) = false;
+        if (!enqueue(bound(free_ctx_q), kc)) {
+            destruct_context(c);
+            deallocate(heap_locked(get_kernel_heaps()), kc, kc->size);
+        }
         return;
     }
 
-    bound(queued) = false;
-    if (!enqueue(bound(free_ctx_q), kc)) {
-        destruct_context(&kc->context);
-        deallocate(heap_locked(get_kernel_heaps()), kc, kc->size);
+    /* The final release may happen while running in the context (and on the
+       context stack): a woken blockq action runs on the stack of its context
+       (context_apply_1), and context_switch_and_branch() pauses prev while
+       still on prev's stack. In both cases the context is either the current
+       context or still active on a cpu. A release from an interrupt handler
+       is deferred as well, because enqueue() on the free list is not
+       irq-safe. Otherwise no stack of the context is in use, and the context
+       goes to the free list at once. If the free list is full, the release is
+       deferred rather than deallocated, so that the memory of the context
+       stays valid until the code that made the final release returns (e.g.
+       closure_finish() of a contextual closure reads ctx->transient_heap
+       after the completion that released the context). */
+    if (c != get_current_context(ci) && c->active_cpu == -1u &&
+        ci->state != cpu_interrupt && enqueue(bound(free_ctx_q), kc)) {
+        context_free_stat_add(direct);
+        return;
     }
+    bound(queued) = true;
+    context_free_stat_add(deferred);
+    assert(enqueue_irqsafe(ci->cpu_queue, closure_self()));
 }
 
 static void kernel_context_pause(context c)

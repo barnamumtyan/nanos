@@ -913,6 +913,12 @@ static boolean vm_exit_match(u8 exit_code, tuple config, symbol option, boolean 
 
 void vm_exit(u8 code)
 {
+#ifdef CONTEXT_FREE_STATS
+    rprintf("context free: direct %ld, deferred %ld, cpu_queue max %ld of %d\n",
+            context_free_stats.direct, context_free_stats.deferred,
+            context_free_stats.cpu_queue_max, CPU_QUEUE_SIZE);
+#endif
+
 #ifdef SMP_DUMP_FRAME_RETURN_COUNT
     rprintf("cpu\tframe returns\n");
     cpuinfo ci;

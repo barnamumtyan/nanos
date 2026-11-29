@@ -48,6 +48,10 @@ SRCS-kernel.elf+= \
 	$(SRCDIR)/kernel/lockstats.c
 endif
 
+ifneq ($(CONTEXT_FREE_STATS),)
+CFLAGS+= -DCONTEXT_FREE_STATS
+endif
+
 ifeq ($(MANAGEMENT),telnet)
 CFLAGS+= -DMANAGEMENT_TELNET
 SRCS-kernel.elf+= \
