@@ -1229,8 +1229,8 @@ closure_func_basic(fdesc_ioctl, sysreturn, netsock_ioctl,
  * length of the listener's incoming queue, written at each enqueue and at each accept. lwIP admits
  * a connection only while the count is below the backlog, which is at most SOCK_QUEUE_LEN, so the
  * queue has room for each connection that lwIP admits. A child that dies before its accept stays
- * in the queue until accept() returns it, as on Linux, and keeps its place in the count until
- * then. tcp_backlog_delayed() and tcp_backlog_accepted() of lwIP are not used: with them lwIP
+ * in the queue, and keeps its place in the count, until accept_bh() takes it off the queue and
+ * drops it. tcp_backlog_delayed() and tcp_backlog_accepted() of lwIP are not used: with them lwIP
  * released the place of a child when it freed the child's pcb, and then admitted connections for
  * which the queue had no room. Called with the lock of the listen pcb held. */
 static void netsock_backlog_set_locked(netsock s, struct tcp_pcb *listen_lw)
@@ -2273,13 +2273,27 @@ closure_function(5, 1, sysreturn, accept_bh,
 
     context ctx = context_from_closure(closure_self());
 
+    boolean dequeued = false;
     while ((child = dequeue(s->incoming)) != INVALID_ADDRESS) {
+        dequeued = true;
         if (child->info.tcp.state == TCP_SOCK_UNDEFINED)
             /* The peer is gone before this connection could be accepted; drop it here. */
             apply(child->sock.f.close, 0, io_completion_ignore);
         else
             break;
     }
+
+    /* Release the places of the children taken off the queue in the lwIP listen backlog. This
+     * comes before any return: if every child was dead and none is left, a count above the length
+     * of the queue would make lwIP refuse each new SYN, and no enqueue would write it again. */
+    if (dequeued) {
+        struct tcp_pcb *listen_lw = netsock_tcp_get(s);
+        if (listen_lw) {
+            netsock_backlog_set_locked(s, listen_lw);
+            netsock_tcp_put(listen_lw);
+        }
+    }
+
     if (child == INVALID_ADDRESS) {
         if ((s->sock.f.flags & SOCK_NONBLOCK) || (bqflags & BLOCKQ_ACTION_TIMEDOUT)) {
             rv = -EAGAIN;
@@ -2330,13 +2344,6 @@ closure_function(5, 1, sysreturn, accept_bh,
                         (child->info.tcp.flags & SOCK_TCP_CFG_FLAGS);
         tcp_unlock(tcp_lw);
         tcp_unref(tcp_lw);
-    }
-
-    /* release the place of the child in the lwIP listen backlog */
-    struct tcp_pcb *listen_lw = netsock_tcp_get(s);
-    if (listen_lw) {
-        netsock_backlog_set_locked(s, listen_lw);
-        netsock_tcp_put(listen_lw);
     }
 
     rv = allocate_fd(child->p, child);
