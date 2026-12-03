@@ -270,6 +270,38 @@ static inline boolean is_thread_context(context c)
     return c->type == CONTEXT_TYPE_THREAD;
 }
 
+/* Counts of free_kernel_context(): final releases that return the context to
+   the free list at once (direct), final releases deferred to the runloop
+   through cpu_queue (deferred), and the highest length of a cpu_queue at the
+   top of runloop_internal() (cpu_queue_max). Printed by vm_exit(), and each
+   time cpu_queue_max rises to a new power of two, for a program that never
+   exits. Build with CONTEXT_FREE_STATS=1 on the make command line. */
+#ifdef CONTEXT_FREE_STATS
+extern struct context_free_stats {
+    u64 direct;
+    u64 deferred;
+    u64 cpu_queue_max;
+} context_free_stats;
+#define context_free_stat_add(field) fetch_and_add(&context_free_stats.field, 1)
+static inline void context_free_stat_cpu_queue(u64 length)
+{
+    u64 max = context_free_stats.cpu_queue_max;
+    while (length > max) {
+        if (compare_and_swap_64(&context_free_stats.cpu_queue_max, max, length)) {
+            /* the highest set bit of length is above the highest set bit of max */
+            if ((length ^ max) > max)
+                rprintf("context free: direct %ld, deferred %ld, cpu_queue max %ld\n",
+                        context_free_stats.direct, context_free_stats.deferred, length);
+            break;
+        }
+        max = context_free_stats.cpu_queue_max;
+    }
+}
+#else
+#define context_free_stat_add(field)
+#define context_free_stat_cpu_queue(length)
+#endif
+
 static inline __attribute__((always_inline)) context get_current_context(cpuinfo ci)
 {
     return ci->m.current_context;

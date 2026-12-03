@@ -192,6 +192,7 @@ NOTRACE void __attribute__((noreturn)) runloop_internal(void)
                 queue_length(async_queue_1), queue_length(bhqueue),
                 queue_length(runqueue), sched_queue_length(&ci->thread_queue));
     ci->state = cpu_kernel;
+    context_free_stat_cpu_queue(queue_length(ci->cpu_queue));
     /* Make sure TLB entries are appropriately flushed before doing any work */
     page_invalidate_flush();
     timestamp timeout = 0;

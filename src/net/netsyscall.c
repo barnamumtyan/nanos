@@ -1225,6 +1225,27 @@ closure_func_basic(fdesc_ioctl, sysreturn, netsock_ioctl,
 /* Must fit in a u8_t, because it may be used as backlog value for tcp_listen_with_backlog(). */
 #define SOCK_QUEUE_LEN 255
 
+/* The count with which lwIP admits a connection to a listener, accepts_pending, is a copy of the
+ * length of the listener's incoming queue, written at each enqueue and at each accept. lwIP admits
+ * a connection only while the count is below the backlog, which is at most SOCK_QUEUE_LEN, so the
+ * queue has room for each connection that lwIP admits. A child that dies before its accept stays
+ * in the queue until accept() returns it, as on Linux, and keeps its place in the count until
+ * then. tcp_backlog_delayed() and tcp_backlog_accepted() of lwIP are not used: with them lwIP
+ * released the place of a child when it freed the child's pcb, and then admitted connections for
+ * which the queue had no room. Called with the lock of the listen pcb held. */
+static void netsock_backlog_set_locked(netsock s, struct tcp_pcb *listen_lw)
+{
+    u64 length = queue_length(s->incoming);
+    ((struct tcp_pcb_listen *)listen_lw)->accepts_pending = MIN(length, SOCK_QUEUE_LEN);
+}
+
+static void netsock_backlog_sync(netsock s, struct tcp_pcb *listen_lw)
+{
+    tcp_lock(listen_lw);
+    netsock_backlog_set_locked(s, listen_lw);
+    tcp_unlock(listen_lw);
+}
+
 closure_func_basic(fdesc_close, sysreturn, socket_close,
                    context ctx, io_completion completion)
 {
@@ -2142,6 +2163,15 @@ static err_t accept_tcp_from_lwip(void * z, struct tcp_pcb * lw, err_t err)
         return err;               /* lwIP doesn't care */
     }
 
+    /* A connection that lwIP admitted before the last netsock_backlog_sync() can find the queue
+     * full. It is refused before anything is allocated for it, as lwIP refuses a connection over
+     * the backlog: lwIP aborts it, and no line goes to the console. */
+    if (queue_full(s->incoming)) {
+        net_debug("incoming queue full, pcb %p\n", lw);
+        err = ERR_BUF;      /* lwIP will do tcp_abort */
+        goto unlock_out;
+    }
+
     netsock sn;
     int rv = allocate_sock(s->p, s->sock.domain, SOCK_STREAM, 0, false, &sn);
     if (rv < 0) {
@@ -2158,14 +2188,9 @@ static err_t accept_tcp_from_lwip(void * z, struct tcp_pcb * lw, err_t err)
     tcp_recv(lw, tcp_input_lower);
     tcp_err(lw, lwip_tcp_conn_err);
     tcp_sent(lw, lwip_tcp_sent);
-    if (!enqueue(s->incoming, sn)) {
-        msg_err("%s queue overrun", func_ss);
-        err = ERR_BUF;      /* lwIP will do tcp_abort */
-        goto unlock_out;
-    }
-
-    /* consume a slot in the lwIP listen backlog */
-    tcp_backlog_delayed(lw);
+    /* The lock of s orders the producers, and a consumer only makes room. */
+    assert(enqueue(s->incoming, sn));
+    netsock_backlog_sync(s, s->info.tcp.lw);
 
     wakeup_sock(s, WAKEUP_SOCK_RX);
     return ERR_OK;
@@ -2299,14 +2324,19 @@ closure_function(5, 1, sysreturn, accept_bh,
         tcp_ref(tcp_lw);
     netsock_unlock(child);
 
-    /* release slot in lwIP listen backlog */
     if (tcp_lw) {
         tcp_lock(tcp_lw);
-        tcp_backlog_accepted(tcp_lw);
         tcp_lw->flags = (tcp_lw->flags & ~SOCK_TCP_CFG_FLAGS) |
                         (child->info.tcp.flags & SOCK_TCP_CFG_FLAGS);
         tcp_unlock(tcp_lw);
         tcp_unref(tcp_lw);
+    }
+
+    /* release the place of the child in the lwIP listen backlog */
+    struct tcp_pcb *listen_lw = netsock_tcp_get(s);
+    if (listen_lw) {
+        netsock_backlog_set_locked(s, listen_lw);
+        netsock_tcp_put(listen_lw);
     }
 
     rv = allocate_fd(child->p, child);
