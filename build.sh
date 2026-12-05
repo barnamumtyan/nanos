@@ -54,20 +54,32 @@ do
 	esac
 done
 
-# The lwIP fixes live in the vendored repo, which the nanos tree does not
-# track, so its branch has to be checked on its own.
-lwip_subjects=$(git -C vendor/lwip log --format=%s STABLE-2_1_x..HEAD)
-for fix in \
-	"tcp: gate the syn_pending decrement on a per-child flag" \
-	"tcp: take the global lock before a listener lock, never after"
+# The lwIP fixes live in barnamumtyan/lwip, and the Makefile clones one tag
+# of it into vendor/lwip. make clones only when vendor/lwip/.vendored is
+# missing, so after the Makefile moves to a new tag the old clone still
+# builds; vendor/lwip must be at the tag the Makefile names.
+lwip_tag=$(sed -n 's/^\$(LWIPDIR)\/\.vendored:.* -b \([^ ]*\).*/\1/p' Makefile)
+[ -n "$lwip_tag" ] || {
+	echo "build.sh: found no lwIP tag in the Makefile, refusing to install" >&2
+	exit 1
+}
+[ "$(git -C vendor/lwip rev-parse HEAD)" = \
+  "$(git -C vendor/lwip rev-parse -q --verify "$lwip_tag^{commit}")" ] || {
+	echo "build.sh: vendor/lwip is not at $lwip_tag, the Makefile's tag;" \
+		"remove vendor/lwip and run again, refusing to install" >&2
+	exit 1
+}
+
+# The clone is --depth 1 and holds the tagged commit alone, so there are no
+# commit subjects to read. Each fix is checked by a name it adds instead.
+for marker in \
+	"TF_SYNCOUNTED:tcp: gate the syn_pending decrement on a per-child flag" \
+	"tcp_close_locked:tcp: take the global lock before a listener lock, never after"
 do
-	case $lwip_subjects in
-	*"$fix"*) ;;
-	*)
-		echo "build.sh: vendor/lwip is missing '$fix', refusing to install" >&2
+	grep -q "${marker%%:*}" vendor/lwip/src/include/lwip/tcp.h || {
+		echo "build.sh: vendor/lwip is missing '${marker#*:}', refusing to install" >&2
 		exit 1
-		;;
-	esac
+	}
 done
 
 img=output/platform/pc/bin/kernel.img
