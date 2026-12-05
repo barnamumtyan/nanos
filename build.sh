@@ -1,12 +1,20 @@
 #!/bin/sh
-# Builds the fork's x86_64 kernel on this ARM Mac and installs it as the
-# ops version 0.1.55-ospatarul, the one deploy.sh in ospatarul_web pins
-# with --nanos-version. One flag:
+# Builds the fork's x86_64 kernel on this ARM Mac and installs it into
+# ~/.ops/<version>, the name deploy.sh in ospatarul_web pins with
+# --nanos-version. The version comes from git (see FORK-WORKFLOW.md):
 #
-# This file belongs to the fork alone and lives only on the ship2 branch,
-# which is the composition of everything staging runs. It is not part of
-# any upstream change: the branches cut for nanovms/nanos carry one
-# commit each and must never carry this script.
+#   - HEAD at a release tag such as 0.1.56-ospatarul.1, clean tree:
+#     installs as that tag. A release is never rebuilt over: if the
+#     directory exists, the build refuses.
+#   - anything else (dev, a fix branch, local edits): installs as the
+#     git describe name, e.g. 0.1.56-ospatarul.1-3-gabc1234[-dirty].
+#     These are scratch builds for staging trials and may be rebuilt.
+#
+# OPSDIR=... overrides the directory for either.
+#
+# This file belongs to the fork alone and lives on master and dev. It is
+# not part of any upstream change: the branches cut for nanovms/nanos
+# carry one commit each and must never carry this script.
 #
 #	./build.sh          build and install
 #	./build.sh -check   also boot the result in qemu and NMI it
@@ -22,7 +30,20 @@ set -e
 cd "$(dirname "$0")" || exit 1
 
 XTOOLS="$HOME/projects/c/nanos-xtools/bin"
-OPSDIR="${OPSDIR:-$HOME/.ops/0.1.55-ospatarul}"
+if [ -z "$OPSDIR" ]; then
+	release=$(git describe --tags --exact-match --match '*-ospatarul.*' HEAD 2>/dev/null || true)
+	if [ -n "$release" ] && [ -z "$(git status --porcelain --untracked-files=no)" ]; then
+		OPSDIR="$HOME/.ops/$release"
+		[ ! -e "$OPSDIR" ] || {
+			echo "build.sh: release $release is already installed in $OPSDIR;" \
+				"releases are never rebuilt over, refusing" >&2
+			exit 1
+		}
+	else
+		OPSDIR="$HOME/.ops/$(git describe --tags --match '*-ospatarul.*' --dirty)"
+	fi
+fi
+echo "build.sh: will install into $OPSDIR"
 
 [ -x "$XTOOLS/x86_64-elf-ld" ] || {
 	echo "build.sh: no cross binutils at $XTOOLS, see the header comment" >&2
@@ -35,7 +56,7 @@ PATH="$XTOOLS:$PATH" make PLATFORM=pc kernel -j"$(sysctl -n hw.ncpu)"
 # staging depends on. Checking the tree is what catches a build made from
 # the wrong branch or a half-finished merge; checking the image afterwards
 # is what catches a build that did not actually recompile.
-subjects=$(git log --format=%s master..HEAD)
+subjects=$(git log --format=%s HEAD)
 for fix in \
 	"AWS ENA: fall back to host placement when the LLQ memory BAR is unmapped" \
 	"AWS ENA: stop the TX ring on a full submission queue" \
