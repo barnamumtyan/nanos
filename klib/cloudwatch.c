@@ -28,9 +28,6 @@ declare_closure_struct(1, 1, void, cw_aws_cred_handler,
 declare_closure_struct(1, 1, void, cw_aws_setup_complete,
                        timestamp, retry_backoff,
                        status s);
-declare_closure_struct(1, 1, boolean, cw_metrics_in_handler,
-                       buffer_handler, out,
-                       buffer data);
 
 static struct cw {
     heap h;
@@ -47,8 +44,6 @@ static struct cw {
     timestamp metrics_interval;
     struct timer metrics_timer;
     closure_struct(timer_handler, metrics_timer_handler);
-    closure_struct(connection_handler, metrics_conn_handler);
-    closure_struct(cw_metrics_in_handler, metrics_in_handler);
     struct console_driver log_driver;
     char log_servername[64];
     bytes log_servername_len;
@@ -565,33 +560,34 @@ static void cw_metrics_add_percent(buffer dest, boolean first, sstring metric, i
     push_u8(dest, '}');
 }
 
-define_closure_function(1, 1, boolean, cw_metrics_in_handler,
-                        buffer_handler, out,
-                        buffer data)
+closure_function(1, 1, void, cw_metrics_vh,
+                 boolean, parsed,
+                 value v)
 {
-    if (data) {
-        if (buffer_strstr(data, ss("200 OK")) < 0) {
-            if (buffer_strstr(data, ss(AWS_ERR_TOKEN_EXPIRED)) >= 0) {
-                remove_timer(kernel_timers, &cw.metrics_timer, 0);
-                aws_cred_get(cw.h, init_closure(&cw.aws_cred_handler, cw_aws_cred_handler,
-                                                (status_handler)&cw.aws_setup_complete));
-            } else {
-                msg_err("%s error: server response: '%b'", func_ss, data);
-            }
-        }
-        apply(bound(out), 0);
+    bound(parsed) = true;
+    if (http_resp_is_ok(v))
+        return;
+    buffer content = get_string(v, sym(content));
+    if (content && (buffer_strstr(content, ss(AWS_ERR_TOKEN_EXPIRED)) >= 0)) {
+        remove_timer(kernel_timers, &cw.metrics_timer, 0);
+        aws_cred_get(cw.h, init_closure(&cw.aws_cred_handler, cw_aws_cred_handler,
+                                        (status_handler)&cw.aws_setup_complete));
+    } else {
+        msg_err("%s: unexpected response %v", func_ss, v);
     }
-    return true;
 }
 
-closure_func_basic(connection_handler, input_buffer_handler, cw_metrics_conn_handler,
-                   buffer_handler out)
+closure_function(2, 1, input_buffer_handler, cw_metrics_ch,
+                 buffer_handler, parser, boolean *, parsed,
+                 buffer_handler out)
 {
+    buffer_handler parser = bound(parser);
+    input_buffer_handler ibh = INVALID_ADDRESS;
     if (!out)
-        return INVALID_ADDRESS;
+        goto exit;
     tuple req = allocate_tuple();
     if (req == INVALID_ADDRESS)
-        return INVALID_ADDRESS;
+        goto exit;
     set(req, sym(url), alloca_wrap_cstring("/"));
     set(req, sym(host), alloca_wrap_buffer(cw.hostname, cw.hostname_len));
     aws_req_set_date(req, little_stack_buffer(16));
@@ -614,26 +610,49 @@ closure_func_basic(connection_handler, input_buffer_handler, cw_metrics_conn_han
     cw_metrics_add_percent(body, false, ss("mem_used_percent"), used * 100 / total);
     if (!buffer_write_cstring(body, "]}"))
         goto req_done;
+    ibh = closure(cw.h, cw_log_meta_ibh, parser, bound(parsed), out);
+    if (ibh == INVALID_ADDRESS)
+        goto req_done;
     success = cw_aws_req_send(ss(CLOUDWATCH_SERVICE_NAME),
                               ss("GraniteServiceVersion20100801.PutMetricData"), req, body, out);
+    if (!success) {
+        deallocate_closure(ibh);
+        ibh = INVALID_ADDRESS;
+    }
   req_done:
     if (!success)
         deallocate_buffer(body);
     deallocate_value(req);
-    if (success)
-        return init_closure(&cw.metrics_in_handler, cw_metrics_in_handler, out);
-    else
-        return INVALID_ADDRESS;
+  exit:
+    closure_finish();
+    if (ibh == INVALID_ADDRESS)
+        apply(parser, 0);
+    return ibh;
 }
 
 static void cw_metrics_send(const ip_addr_t *server)
 {
-    if (server) {
-        status s = direct_connect(cw.h, (ip_addr_t *)server, 80,
-                                  (connection_handler)&cw.metrics_conn_handler);
-        if (!is_ok(s))
-            timm_dealloc(s);
+    if (!server)
+        return;
+    value_handler vh = closure(cw.h, cw_metrics_vh, false);
+    if (vh == INVALID_ADDRESS)
+        return;
+    buffer_handler parser = allocate_http_parser(cw.h, false, vh);
+    if (parser == INVALID_ADDRESS) {
+        deallocate_closure(vh);
+        return;
     }
+    connection_handler ch = closure(cw.h, cw_metrics_ch, parser,
+                                    &closure_member(cw_metrics_vh, vh, parsed));
+    if (ch == INVALID_ADDRESS)
+        goto dealloc_parser;
+    status s = direct_connect(cw.h, (ip_addr_t *)server, 80, ch);
+    if (is_ok(s))
+        return;
+    timm_dealloc(s);
+    deallocate_closure(ch);
+  dealloc_parser:
+    apply(parser, 0);
 }
 
 closure_func_basic(timer_handler, void, cw_metrics_timer_handler,
@@ -921,7 +940,6 @@ int init(status_handler complete)
     if (cw.metrics_interval) {
         init_timer(&cw.metrics_timer);
         init_closure_func(&cw.metrics_timer_handler, timer_handler, cw_metrics_timer_handler);
-        init_closure_func(&cw.metrics_conn_handler, connection_handler, cw_metrics_conn_handler);
     }
     tuple logging = get_tuple(cw_config, sym(logging));
     if (logging) {
