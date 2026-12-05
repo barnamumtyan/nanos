@@ -2029,7 +2029,14 @@ int ena_com_get_dev_attr_feat(struct ena_com_dev *ena_dev,
 
 void ena_com_admin_q_comp_intr_handler(struct ena_com_dev *ena_dev)
 {
-    ena_com_handle_admin_completion(&ena_dev->admin_queue);
+    struct ena_com_admin_queue *admin_queue = &ena_dev->admin_queue;
+    unsigned long flags = 0;
+
+    /* ena_com_wait_and_process_admin_cq() always polls, and the poller walks the completion
+     * queue under q_lock. This handler walks the same queue, so it takes the same lock. */
+    ENA_SPINLOCK_LOCK(admin_queue->q_lock, flags);
+    ena_com_handle_admin_completion(admin_queue);
+    ENA_SPINLOCK_UNLOCK(admin_queue->q_lock, flags);
 }
 
 /* ena_handle_specific_aenq_event:
