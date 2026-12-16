@@ -81,8 +81,7 @@ struct log {
     u64 total_entries, obsolete_entries;
     rangemap extensions;
     log_ext current;
-    buffer tuple_staging;
-    vector encoding_lengths;
+    buffer tuple_staging;   /* records to write, each behind its length, see log_stage_open() */
     u64 tuple_bytes_remain;
 
     struct timer flush_timer;
@@ -206,16 +205,13 @@ static log log_new(heap h, tfs fs)
     tl->tuple_staging = allocate_buffer(staging_heap, PAGESIZE /* arbitrary */);
     if (tl->tuple_staging == INVALID_ADDRESS)
         goto fail_dealloc_dict;
-    tl->encoding_lengths = allocate_vector(h, 512);
-    if (tl->encoding_lengths == INVALID_ADDRESS)
-        goto fail_dealloc_staging;
     tl->tuple_bytes_remain = 0;
     tl->dirty = false;
     tl->flushing = false;
     init_timer(&tl->flush_timer);
     tl->flush_completions = allocate_vector(tl->h, COMPLETION_QUEUE_SIZE);
     if (tl->flush_completions == INVALID_ADDRESS)
-        goto fail_dealloc_encoding_lengths;
+        goto fail_dealloc_staging;
     tl->total_entries = tl->obsolete_entries = 0;
 #ifndef TLOG_READ_ONLY
     tl->extensions = allocate_rangemap(h);
@@ -235,8 +231,6 @@ static log log_new(heap h, tfs fs)
     return tl;
   fail_dealloc_completions:
     deallocate_vector(tl->flush_completions);
-  fail_dealloc_encoding_lengths:
-    deallocate_vector(tl->encoding_lengths);
   fail_dealloc_staging:
     deallocate_buffer(tl->tuple_staging);
   fail_dealloc_dict:
@@ -404,12 +398,15 @@ static inline boolean log_write_internal(log tl, merge m)
     log_ext ext = tl->current;
     assert(ext);
 
-    int n = vector_length(tl->encoding_lengths);
+    buffer records = tl->tuple_staging;
     tlog_ext_lock(ext);
-    for (int i = 0; i < n; i++) {
+    while (buffer_length(records) > 0) {
         u64 size;
         u64 written = 0;
-        u64 remaining = (u64)vector_get(tl->encoding_lengths, i);
+        u64 remaining;
+        assert(buffer_length(records) > sizeof(remaining));
+        runtime_memcpy(&remaining, buffer_ref(records, 0), sizeof(remaining));
+        buffer_consume(records, sizeof(remaining));
         assert(remaining > 0);
         do {
             assert(buffer_length(tl->tuple_staging) > 0);
@@ -420,8 +417,12 @@ static inline boolean log_write_internal(log tl, merge m)
                 tlog_ext_unlock(ext);
                 status_handler sh = apply_merge(m);
                 ext = log_extend(tl, TFS_LOG_DEFAULT_EXTENSION_SIZE, sh);
-                if (ext == INVALID_ADDRESS)
+                if (ext == INVALID_ADDRESS) {
+                    /* The rest of this record has lost its length; a later flush must
+                       not read it as a new record. */
+                    buffer_clear(records);
                     return false;
+                }
                 size = log_size(ext);
                 staging = &ext->staging;
                 tlog_ext_lock(ext);
@@ -446,7 +447,6 @@ static inline boolean log_write_internal(log tl, merge m)
         } while (remaining > 0);
     }
     tlog_ext_unlock(ext);
-    vector_clear(tl->encoding_lengths);
     return true;
 }
 
@@ -628,16 +628,36 @@ static void log_set_dirty(log tl)
 }
 #endif
 
+/* Each record in tuple_staging starts with its encoded length, a u64 that stays in
+   memory and is never written to disk. The lengths used to live in a vector of their
+   own on the general heap, which cannot allocate more than 2 MB contiguously; while
+   a flush or a compaction is in flight the records pile up, and the vector died at
+   about 131072 of them, long before TFS_LOG_MAX_TUPLE_STAGING_BYTES could stop the
+   writes with ENOSPC. tuple_staging is on the vmem heap and that check bounds it. */
+static boolean log_stage_open(log tl, u64 *offset)
+{
+    u64 length = 0;
+    *offset = buffer_length(tl->tuple_staging);
+    return buffer_write(tl->tuple_staging, &length, sizeof(length));
+}
+
+static void log_stage_close(log tl, u64 offset)
+{
+    u64 length = buffer_length(tl->tuple_staging) - offset - sizeof(length);
+    runtime_memcpy(buffer_ref(tl->tuple_staging, offset), &length, sizeof(length));
+}
+
 boolean log_write_eav(log tl, tuple e, symbol a, value v)
 {
     tlog_debug("log_write_eav: tl %p, e %p, a %b, v %p\n", tl, e, symbol_string(a), v);
-    u64 len = buffer_length(tl->tuple_staging);
-    if ((tl->state == TLOG_STATE_FAILED) || len >= TFS_LOG_MAX_TUPLE_STAGING_BYTES)
+    u64 offset;
+    if ((tl->state == TLOG_STATE_FAILED) ||
+        buffer_length(tl->tuple_staging) >= TFS_LOG_MAX_TUPLE_STAGING_BYTES ||
+        !log_stage_open(tl, &offset))
         return false;
     encode_eav(tl->tuple_staging, tl->dictionary, e, a, v, &tl->obsolete_entries);
     tl->total_entries++;
-    len = buffer_length(tl->tuple_staging) - len;
-    vector_push(tl->encoding_lengths, (void *)len);
+    log_stage_close(tl, offset);
     log_set_dirty(tl);
     return (tl->state != TLOG_STATE_FAILED);
 }
@@ -645,12 +665,13 @@ boolean log_write_eav(log tl, tuple e, symbol a, value v)
 boolean log_write(log tl, tuple t)
 {
     tlog_debug("log_write: tl %p, t %p\n", tl, t);
-    u64 len = buffer_length(tl->tuple_staging);
-    if ((tl->state == TLOG_STATE_FAILED) || len >= TFS_LOG_MAX_TUPLE_STAGING_BYTES)
+    u64 offset;
+    if ((tl->state == TLOG_STATE_FAILED) ||
+        buffer_length(tl->tuple_staging) >= TFS_LOG_MAX_TUPLE_STAGING_BYTES ||
+        !log_stage_open(tl, &offset))
         return false;
     encode_tuple(tl->tuple_staging, tl->dictionary, t, &tl->total_entries);
-    len = buffer_length(tl->tuple_staging) - len;
-    vector_push(tl->encoding_lengths, (void *)len);
+    log_stage_close(tl, offset);
     log_set_dirty(tl);
     return (tl->state != TLOG_STATE_FAILED);
 }
@@ -947,7 +968,6 @@ void log_destroy(log tl)
     deallocate_rangemap(tl->extensions, stack_closure(log_dealloc_ext_node,
         tl));
 #endif
-    deallocate_vector(tl->encoding_lengths);
     deallocate_buffer(tl->tuple_staging);
     close_log_extension(tl->current);
     deallocate_table(tl->dictionary);
