@@ -41,7 +41,9 @@ BSS_RO_AFTER_INIT static kernel_heaps init_heaps;
 #define SHUTDOWN_COMPLETIONS_SIZE 8
 
 static u64 bootstrap_base;
-BSS_RO_AFTER_INIT static u64 bootstrap_limit;
+/* Not read-only after init: the virtual_page id heap keeps its range bitmaps on the bootstrap
+ * heap, and bootstrap_alloc() moves this limit when a bitmap grows at runtime. */
+static u64 bootstrap_limit;
 static u64 bootstrap_alloc(heap h, bytes length)
 {
     u64 result = bootstrap_base;
